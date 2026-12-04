@@ -10,7 +10,7 @@ import { createProactiveOutbox } from './proactive-outbox.mjs';
 
 const workerModule = new URL('./v21-worker.mjs', import.meta.url);
 const shim = new URL('./worker-shim.mjs', import.meta.url).href;
-const expectedDigest = '4038d82554ffc010c0fac1b433fe77221429184ded8eb0de991f5889759b1198';
+const expectedDigest = 'ac90aa48e9e3fdae49de03f15f09bdcd3a6749f93a9fda4d4ae6e2eda2034656';
 if (createHash('sha256').update(readFileSync(workerModule)).digest('hex') !== expectedDigest) throw new Error('worker_bundle_hash_mismatch');
 const hook = registerHooks({
   resolve(specifier, context, next) {

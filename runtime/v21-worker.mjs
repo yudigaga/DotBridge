@@ -6305,7 +6305,7 @@ async function normalizeWechatInbound({ mode, binding, delivery, lookupReference
     projectId = null;
     manualTrigger = Boolean(commandPrefix);
   } else if (projects === void 0) {
-    const prefix = /^(?:点桥：|@小智(?=$|[\s：:，,]))[\s：:，,]*/u.exec(rawText)?.[0];
+    const prefix = /^(?:点桥：|@dot(?=$|[\s：:，,]))[\s：:，,]*/u.exec(rawText)?.[0];
     text = prefix ? rawText.slice(prefix.length) : rawText;
     manualTrigger = Boolean(prefix);
   } else {
@@ -6336,7 +6336,7 @@ var PROJECT_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/u;
 var LABEL = /^[\p{L}\p{N}][\p{L}\p{M}\p{N}._-]{0,31}$/u;
 var MAX_PROJECTS = 32;
 var MAX_ALIASES = 8;
-var manualPrefix = /^(?:点桥：|@小智(?=$|[\s：:，,]))[\p{Zs}\t：:，,]*/u;
+var manualPrefix = /^(?:点桥：|@dot(?=$|[\s：:，,]))[\p{Zs}\t：:，,]*/u;
 var projectPrefix = /^#([^\s：:，,]+)[\p{Zs}\t：:，,]*/u;
 function labelKey(label) {
   if (typeof label !== "string") return null;

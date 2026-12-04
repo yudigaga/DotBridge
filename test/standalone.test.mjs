@@ -482,7 +482,7 @@ test('the signed owner event preserves project requests and keeps native quotati
   assert.equal((await controls('manual')).status, 200);
   await delay(15);
   assert.equal((await post(inbound('92113', '#示例 查进度'))).status, 409);
-  const manualId = await accept(inbound('92114', '@小智 #示例 查进度'));
+  const manualId = await accept(inbound('92114', '@dot #示例 查进度'));
   await expectEvent(manualId, '#示例 查进度');
   const bridgePrefix = await accept(inbound('92131', '点桥： #示例 查进度'));
   await expectEvent(bridgePrefix, '#示例 查进度');
