@@ -5,6 +5,34 @@ const transportCodes = new Set([
 ]);
 
 const diagnosticCodes = {
+  attachment_peer: {
+    ready: new Set(['owner_context_checked', 'original_claimed', 'transport_ready']),
+    rejected: new Set(['owner_context_rejected', 'authorization_rejected', 'claim_mismatch', 'peer_rejected']),
+  },
+  attachment_parameters: {
+    ready: new Set(['upload_parameters_ready']),
+    rejected: new Set(['invalid_input', 'authorization_rejected', 'authorization_unavailable', 'provider_rejected',
+      'invalid_response', 'timeout', 'aborted', 'network_error']),
+  },
+  attachment_cdn_locator: {
+    ready: new Set(['upload_cdn_taskid', 'upload_cdn_full_url', 'upload_cdn_parameter_fallback']),
+    rejected: new Set(['locator_rejected', 'upload_cdn_full_url_invalid', 'upload_cdn_origin_rejected',
+      'upload_cdn_path_rejected', 'upload_cdn_fragment_rejected', 'upload_cdn_query_duplicate',
+      'upload_cdn_parameter_missing', 'upload_cdn_parameter_invalid', 'upload_cdn_query_extra',
+      'upload_cdn_filekey_mismatch', 'upload_cdn_taskid_filekey_missing', 'upload_cdn_taskid_invalid']),
+  },
+  attachment_cdn_upload: {
+    progress: new Set(['upload_socket_ready', 'upload_body_queued', 'upload_response_headers']),
+    ready: new Set(['encrypted_upload_ready']),
+    rejected: new Set(['authorization_rejected', 'authorization_unavailable', 'provider_rejected',
+      'invalid_response', 'timeout', 'aborted', 'network_error']),
+  },
+  attachment_submit: {
+    started: new Set(['native_request_started']),
+    submitted: new Set(['provider_accepted', 'provider_status_absent']),
+    rejected: new Set(['authorization_rejected', 'authorization_unavailable', 'provider_rejected', 'aborted', 'timeout']),
+    unknown: new Set(['invalid_fields', 'contradictory_status', ...transportCodes]),
+  },
   reply_transport: { unknown: transportCodes },
   reply_provider: {
     unknown: new Set(['invalid_fields', 'contradictory_status']),

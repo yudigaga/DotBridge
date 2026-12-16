@@ -6,8 +6,9 @@ import { trustedCallbackOrigin } from '../src/callback-origin.js';
 import { ownerPeerBinding } from '../wechat/scope.js';
 
 const systemdCredentialsRoot = '/run/credentials';
-const apiCredentials = `${systemdCredentialsRoot}/dotbridge-api.service`;
+const seoulCredentials = `${systemdCredentialsRoot}/dotbridge-api.service`;
 const proactiveCredentials = `${systemdCredentialsRoot}/dotbridge-proactive-dispatch.service`;
+const peerCredentials = `${systemdCredentialsRoot}/dotbridge-peer.service`;
 
 export function independentOrigin(value) {
   const url = typeof value === 'string' ? URL.parse(value) : null;
@@ -16,9 +17,10 @@ export function independentOrigin(value) {
   return url.origin;
 }
 
-function isDotBridgeSystemdCredential(directory, name, fd, file) {
-  const expected = directory === apiCredentials ||
-    (directory === proactiveCredentials && name === 'proactive-dispatch-key');
+function isSeoulSystemdCredential(directory, name, fd, file) {
+  const expected = directory === seoulCredentials ||
+    (directory === proactiveCredentials && name === 'proactive-dispatch-key') ||
+    (directory === peerCredentials && name === 'build-delivery-config');
   if (process.platform !== 'linux' || !expected ||
       process.env.CREDENTIALS_DIRECTORY !== directory || (file.mode & 0o7777) !== 0o440 ||
       file.uid !== 0 || file.gid !== 0) return false;
@@ -52,14 +54,15 @@ export function credential(directory, name, maxBytes = 1024) {
   const dispatchKey = name === 'proactive-dispatch-key';
   const withinProjections = projection === systemdCredentialsRoot || projection.startsWith(systemdCredentialsRoot + '/');
   if ((projection === proactiveCredentials && !dispatchKey) ||
+      (projection === peerCredentials && (directory !== projection || name !== 'build-delivery-config')) ||
       (dispatchKey && withinProjections && (directory !== projection ||
-        (projection !== apiCredentials && projection !== proactiveCredentials)))) throw new Error('credential_directory_unavailable');
+        (projection !== seoulCredentials && projection !== proactiveCredentials)))) throw new Error('credential_directory_unavailable');
   const fd = openSync(join(directory, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = fstatSync(fd);
     if (!stat.isFile() || stat.nlink !== 1 || stat.size < 1 || stat.size > maxBytes ||
         (process.platform !== 'win32' && (stat.mode & 0o077) !== 0 &&
-          !isDotBridgeSystemdCredential(directory, name, fd, stat))) throw new Error('credential_file_unavailable');
+          !isSeoulSystemdCredential(directory, name, fd, stat))) throw new Error('credential_file_unavailable');
     return readFileSync(fd, 'utf8').trim();
   } finally { closeSync(fd); }
 }

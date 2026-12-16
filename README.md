@@ -26,6 +26,10 @@
 | 本人微信收发 Peer | `node offline/ilink/peer-run.js service` |
 | 可选主动派发 | `node offline/ilink/proactive-dispatch.mjs --dispatch-proactive` |
 
+[全流程图](docs/flow.md)展示部署、签名事件与微信收发。
+
+[附件与发图](docs/attachments.md)说明附件授权、图片回传和诊断日志。
+
 ## 本地验证
 
 使用 Node.js 24.12 或以上和 OpenSSL，在源码目录运行 `npm test`。测试使用本地 TLS、临时 SQLite 和合成收发，覆盖 OAuth、订阅、回执、引用、防重、分段和主动派发。

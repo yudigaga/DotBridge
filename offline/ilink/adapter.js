@@ -5,6 +5,7 @@ import { submitBoundWechatReply, wechatTextMaxBytes } from '../../wechat/reply.j
 import { isOwnerPeer, wechatScopeKeys } from '../../wechat/scope.js';
 import { emitReplyDiagnostic, IlinkSendError } from './reply-diagnostics.js';
 import { classifySendResult, isNativeMessageId as validMessageId, isUnknownReplyIsolationCandidate } from './send-result.js';
+import { peerBuildCommand } from './peer-build-source.mjs';
 
 const pairingPrefix = '点桥配对 ';
 const pairingTtlMs = 5 * 60_000;
@@ -147,7 +148,7 @@ function fragmentAttemptId(eventId, index) {
 // A decoded QR poll or getUpdates response by itself cannot fulfill these contracts.
 export function createIlinkAdapter({
   ownerId, authenticateOwner, verifyScan, verifyDirect, credentialStore, workerRequest, sendText, replyDiagnostic,
-  rememberOwnerContext,
+  rememberOwnerContext, rememberAttachmentContext, attestBuildSource,
   verifyUnknownReplyIsolation, now = Date.now,
 }) {
   let pending = null;
@@ -228,7 +229,8 @@ export function createIlinkAdapter({
   }
 
   async function acceptInbound(evidence) {
-    const event = validateDirect(await verified(verifyDirect, evidence), now());
+    const envelope = await verified(verifyDirect, evidence);
+    const event = validateDirect(envelope, now());
     if (!event) return deny('source_rejected');
     let saved;
     try { saved = await credentialStore.load(); } catch { return deny('state_unavailable'); }
@@ -254,9 +256,18 @@ export function createIlinkAdapter({
       if (originals.get(sourceId) === entry) originals.delete(sourceId);
     }, expiresAt - now()).unref();
     try {
-      const response = await workerRequest('/personal/inbound', delivery);
+      let proof;
+      if (peer && attestBuildSource && text === peerBuildCommand) {
+        proof = await verified(attestBuildSource, envelope, delivery);
+        if (!proof) return deny('source_rejected');
+      }
+      const response = await workerRequest('/personal/inbound', delivery, proof);
       const result = await readJson(response, 1024);
       if (response.status === 409 && result?.code === 'duplicate') return deny('duplicate');
+      if (peer && text === peerBuildCommand && response.status === 409 &&
+          matchesKeys(result, ['error']) && result.error === 'peer_build_source_unavailable') {
+        return deny('source_rejected');
+      }
       if (peer && response.status === 409 &&
           matchesKeys(result, ['error']) && result.error === 'acceptance_filtered') {
         if (originals.get(sourceId) === entry) originals.delete(sourceId);
@@ -274,6 +285,12 @@ export function createIlinkAdapter({
       if (response.status !== 202 || result?.ok !== true || !isUuid(result.id)) return deny('intake_rejected');
       if (getOriginal(sourceId) === entry) {
         entry.original = { ...binding, sourceId, eventId: result.id, contextToken, expiresAt };
+        if (peer && typeof rememberAttachmentContext === 'function') {
+          void Promise.resolve().then(() => rememberAttachmentContext({
+            binding: { ...binding }, eventId: result.id, sourceId, contextToken, observedAt: occurredAt,
+            ...(proof && result.peerBuildReserved === true ? { peerBuild: true } : {}),
+          })).catch(() => {});
+        }
         if (peer && rememberOwnerContext) {
           const { accountId, botId, senderId } = binding;
           void Promise.resolve().then(() => rememberOwnerContext({

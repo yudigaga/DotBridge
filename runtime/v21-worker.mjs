@@ -5935,7 +5935,7 @@ async function claim(env, relay, store) {
     } else if (!await hasSubscriptionGrant(env, context.grantId)) {
       kind = "blocked";
       outcome = "grant_denied";
-    } else if (!await store.relayEligible(context)) {
+    } else if (!await personalRelayEligible(env, store, context)) {
       kind = "changed";
       outcome = "revision_denied";
     }
@@ -5982,7 +5982,7 @@ async function relayRoute(request, env, store) {
   if (personalPermit) {
     if (!matchesKeys(body, ["id", "claimId"]) || !isUuid(body.id) || !isUuid(body.claimId)) return json({ error: "invalid_input" }, 400);
     const context = await relay.takeDeliveryPermit(body.id, body.claimId);
-    if (!context || context.callbackOrigin !== env.CALLBACK_ORIGIN || context.ownerKeyVersion !== ownerKeyVersion(env) || !await hasSubscriptionGrant(env, context.grantId) || !await store.relayEligible(context)) {
+    if (!context || context.callbackOrigin !== env.CALLBACK_ORIGIN || context.ownerKeyVersion !== ownerKeyVersion(env) || !await hasSubscriptionGrant(env, context.grantId) || !await personalRelayEligible(env, store, context)) {
       return json({ error: "claim_not_active" }, 409);
     }
     return noContent();
@@ -6109,12 +6109,12 @@ async function verifyCallback(env, subscription, attempt) {
 }
 __name(verifyCallback, "verifyCallback");
 async function sendPersonalEvent(env, { event: event2, subscription, revision, claimId }, isStillActive) {
-  const { id, text, quote, occurredAt } = event2;
+  const { id, text, quote, occurredAt, attachmentId } = event2;
   const message = {
     eventId: id,
     name: PERSONAL_EVENT_NAME,
     timestamp: new Date(occurredAt).toISOString(),
-    data: { eventId: id, text, quote },
+    data: attachmentId ? { eventId: id, attachmentId } : { eventId: id, text, quote },
     cursor: null
   };
   const response = await postSigned(env, { subscription, id, message, kind: "event", revision, isStillActive, deliveryClaimId: claimId });
@@ -6406,6 +6406,11 @@ var replySize = /* @__PURE__ */ __name((text) => encoder5.encode(JSON.stringify(
 
 // src/personal-store.js
 var PAYLOAD_TTL_MS = 5 * 6e4;
+var EVENT_AUTHORIZATION_TTL_MS = 2 * 60 * 6e4;
+var BUILD_DELEGATION_CLAIM_MS = 2 * 6e4;
+var BUILD_DELIVERY_TTL_MS = 10 * 6e4;
+var BUILD_DELIVERY_MAX_BYTES = 10 * 1024 * 1024;
+var PROJECT_BUILD_COMMAND = "#示例项目 构建给我";
 var DEDUPE_TTL_MS = 24 * 60 * 6e4;
 var SOURCE_AGE_MS = 2 * 6e4;
 var CLAIM_TTL_MS = 15e3;
@@ -6483,6 +6488,11 @@ var PersonalStore = class extends DurableObject {
       );
       CREATE INDEX IF NOT EXISTS personal_event_queue ON personal_events (active, event_state, seq);
       CREATE INDEX IF NOT EXISTS personal_reply_queue ON personal_events (active, reply_state, seq);
+      CREATE TABLE IF NOT EXISTS personal_attachment_events (event_id TEXT PRIMARY KEY, attachment_id TEXT UNIQUE);
+      CREATE TABLE IF NOT EXISTS personal_event_authorizations (
+        event_id TEXT PRIMARY KEY, pairing_key TEXT NOT NULL, subscription_id TEXT NOT NULL,
+        source_id TEXT NOT NULL, expires_at INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS personal_refs (ref_id TEXT PRIMARY KEY, text TEXT, expires_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS personal_owner_probes (marker_sha TEXT PRIMARY KEY, event_id TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS personal_reply_circuit (
@@ -6490,6 +6500,13 @@ var PersonalStore = class extends DurableObject {
         count INTEGER NOT NULL DEFAULT 0, started_at INTEGER, tripped_at INTEGER
       );
       INSERT OR IGNORE INTO personal_reply_circuit (singleton) VALUES (1);
+    `);
+    if (env.DOTBRIDGE_XIAOZHI_UPLOAD) this.#sql(`
+      CREATE TABLE IF NOT EXISTS personal_result_sources (
+        event_id TEXT PRIMARY KEY, pairing_key TEXT NOT NULL, subscription_id TEXT NOT NULL,
+        source_id TEXT NOT NULL, expires_at INTEGER NOT NULL, reserved INTEGER NOT NULL DEFAULT 0,
+        outer_digest TEXT NOT NULL
+      ) STRICT
     `);
   }
   #sql(query, ...params) {
@@ -6503,6 +6520,30 @@ var PersonalStore = class extends DurableObject {
   }
   #event(id) {
     return isUuid(id) ? this.#row("SELECT * FROM personal_events WHERE id = ?", id) : null;
+  }
+  #hasOwnerFileIntents() {
+    return Boolean(this.#row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'personal_owner_file_intents'"));
+  }
+  #storeOwnerFileIntent(eventId, intent, state, occurredAt) {
+    if (state.mode !== "auto" || !state.replies_enabled || intent.expiresAt <= Date.now() || intent.subscriptionId !== state.subscription_id ||
+        intent.grantId !== state.grant_id || intent.revision !== state.revision) return;
+    this.#sql(`
+      CREATE TABLE IF NOT EXISTS personal_owner_file_intents (
+        event_id TEXT PRIMARY KEY REFERENCES personal_events(id) ON DELETE CASCADE,
+        binding_key TEXT NOT NULL, subscription_id TEXT NOT NULL, grant_id TEXT NOT NULL,
+        source_id TEXT NOT NULL, intent_sha256 TEXT NOT NULL,
+        project_id TEXT NOT NULL, content_key TEXT NOT NULL, built_from INTEGER, built_through INTEGER,
+        expires_at INTEGER NOT NULL, notified INTEGER NOT NULL DEFAULT 0
+      ) STRICT
+    `);
+    this.#sql(`
+      INSERT INTO personal_owner_file_intents
+        (event_id, binding_key, subscription_id, grant_id, source_id, intent_sha256,
+         project_id, content_key, built_from, built_through, expires_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `, eventId, intent.bindingKey, intent.subscriptionId, intent.grantId, intent.sourceId, intent.intentSha256,
+      intent.projectId, intent.contentKey, intent.builtFrom, intent.builtThrough,
+      Math.min(intent.expiresAt, state.expires_at, occurredAt + PAYLOAD_TTL_MS));
   }
   #resetReplyCircuit() {
     this.#sql("UPDATE personal_reply_circuit SET count = 0, started_at = NULL, tripped_at = NULL WHERE singleton = 1");
@@ -6529,6 +6570,10 @@ var PersonalStore = class extends DurableObject {
       WHERE active = 1 AND reply_state IN ('none', 'queued', 'sending', 'submitting', 'isolation_pending', 'isolation_confirmed')
     `);
     this.#sql("DELETE FROM personal_refs");
+    this.#sql("DELETE FROM personal_event_authorizations");
+    if (this.env.DOTBRIDGE_XIAOZHI_UPLOAD) this.#sql("DELETE FROM personal_result_sources");
+    if (this.#hasOwnerFileIntents()) this.#sql("DELETE FROM personal_owner_file_intents");
+    if (this.#hasPeerBuildSources()) this.#sql("DELETE FROM personal_peer_build_sources");
   }
   #stopPending() {
     this.#cancelReplies();
@@ -6581,7 +6626,7 @@ var PersonalStore = class extends DurableObject {
       WHERE active = 1 AND reply_state IN ('sending', 'submitting', 'isolation_pending', 'isolation_confirmed') AND reply_lease <= ?
       RETURNING id
     `, now).toArray();
-    if (expiredEvents.length || expiredReplies.length) this.#pause(now);
+    if (expiredEvents.some(({ id }) => !this.#row("SELECT 1 FROM personal_attachment_events WHERE event_id = ?", id)) || expiredReplies.length) this.#pause(now);
     this.#sql(`
       UPDATE personal_events SET event_state = CASE event_state WHEN 'queued' THEN 'expired' WHEN 'sending' THEN 'unknown' ELSE event_state END,
         reply_state = CASE reply_state WHEN 'queued' THEN 'expired' WHEN 'sending' THEN 'unknown' WHEN 'submitting' THEN 'unknown'
@@ -6591,6 +6636,18 @@ var PersonalStore = class extends DurableObject {
       WHERE active = 1 AND payload_until <= ?
     `, now);
     this.#sql("DELETE FROM personal_refs WHERE expires_at <= ?", now);
+    this.#sql("DELETE FROM personal_event_authorizations WHERE expires_at <= ?", now);
+    if (this.env.DOTBRIDGE_XIAOZHI_UPLOAD) this.#sql("DELETE FROM personal_result_sources WHERE expires_at <= ?", now);
+    if (this.#hasOwnerFileIntents()) this.#sql("DELETE FROM personal_owner_file_intents WHERE expires_at <= ?", now);
+    if (this.#hasPeerBuildSources()) {
+      this.#sql("DELETE FROM personal_peer_build_sources WHERE expires_at <= ?", now);
+      if (this.#hasBuildDeliveries()) this.#sql("DELETE FROM personal_peer_build_deliveries WHERE expires_at <= ?", now);
+    }
+    this.#sql(`
+      UPDATE personal_attachment_events SET attachment_id = NULL WHERE attachment_id IS NOT NULL AND event_id IN
+        (SELECT id FROM personal_events WHERE active = 0 OR payload_until <= ?)
+    `, now);
+    this.#sql("DELETE FROM personal_attachment_events WHERE event_id IN (SELECT id FROM personal_events WHERE retain_until <= ?)", now);
     this.#sql("DELETE FROM personal_events WHERE retain_until <= ?", now);
     return expired ? state.expires_at : void 0;
   }
@@ -6611,10 +6668,17 @@ var PersonalStore = class extends DurableObject {
         (SELECT MIN(event_lease) FROM personal_events WHERE event_state = 'sending') AS event_lease,
         (SELECT MIN(reply_lease) FROM personal_events WHERE reply_state IN ('sending', 'submitting', 'isolation_pending', 'isolation_confirmed')) AS reply_lease,
         (SELECT MIN(retain_until) FROM personal_events) AS dedupe,
-        (SELECT MIN(expires_at) FROM personal_refs) AS reference
+        (SELECT MIN(expires_at) FROM personal_refs) AS reference,
+        (SELECT MIN(expires_at) FROM personal_event_authorizations) AS event_authorization
       FROM personal_state WHERE singleton = 1
     `);
     const { mode, ...timestamps } = deadlines;
+    if (this.#hasOwnerFileIntents()) {
+      timestamps.ownerFileIntent = this.#row("SELECT MIN(expires_at) AS expires FROM personal_owner_file_intents").expires;
+    }
+    if (this.#hasBuildDeliveries()) {
+      timestamps.buildDelivery = this.#row("SELECT MIN(expires_at) AS expires FROM personal_peer_build_deliveries").expires;
+    }
     const probe = this.env.DOTBRIDGE_OWNER_PROBE;
     if (mode !== "off" && ownerProbeOpen(probe, Date.now())) timestamps.probe = probe.expiresAt;
     const next = Math.min(...Object.values(timestamps).filter((value) => value !== null));
@@ -6740,13 +6804,22 @@ var PersonalStore = class extends DurableObject {
       return state.accept_after === revision && state.mode !== "off" && state.subscription_id === id && state.grant_id === grantId && this.#matchesClaim(this.#event(eventId), deliveryClaimId, "event");
     });
   }
+  relayAttachment(eventId) {
+    return this.#row("SELECT attachment_id FROM personal_attachment_events WHERE event_id = ?", eventId);
+  }
   #probeEvent(probe) {
     return this.#row("SELECT event_id FROM personal_owner_probes WHERE marker_sha = ?", probe.markerHash)?.event_id;
   }
-  async enqueue({ messageKey, sourceId, text, quote, occurredAt, expectedRevision, oneShotDeadline }) {
-    if (typeof messageKey !== "string" || !hex256.test(messageKey) || !publicId(sourceId) || typeof text !== "string" || !text.trim() || !(quote === null || typeof quote === "string") || encoder6.encode(JSON.stringify({ text, quote })).byteLength > PERSONAL_CONTENT_MAX_BYTES || !Number.isSafeInteger(occurredAt) || expectedRevision !== void 0 && (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) || oneShotDeadline !== void 0 && !Number.isSafeInteger(oneShotDeadline)) {
+  async enqueue({ messageKey, sourceId, text, quote, occurredAt, expectedRevision, oneShotDeadline, attachmentId, attachmentSubscription, eventAuthorizationBinding, peerBuildSource, ownerFileIntent, resultBinding }) {
+    const attachment = attachmentId !== void 0;
+    const validContent = attachment
+      ? isUuid(attachmentId) && Boolean(attachmentSubscription) && sourceId === void 0 && text === void 0 && quote === void 0 && oneShotDeadline === void 0
+      : publicId(sourceId) && typeof text === "string" && Boolean(text.trim()) && (quote === null || typeof quote === "string") && encoder6.encode(JSON.stringify({ text, quote })).byteLength <= PERSONAL_CONTENT_MAX_BYTES;
+    if (typeof messageKey !== "string" || !hex256.test(messageKey) || !validContent || !Number.isSafeInteger(occurredAt) || expectedRevision !== void 0 && (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) || oneShotDeadline !== void 0 && !Number.isSafeInteger(oneShotDeadline)) {
       return failure("invalid_input");
     }
+    const resultId = resultBinding ? crypto.randomUUID() : null;
+    const outerDigest = resultId && await sha256Hex2(resultId + "\n" + text);
     const result2 = this.#transaction((now) => {
       const state = this.#state();
       const probe = this.env.DOTBRIDGE_OWNER_PROBE;
@@ -6758,6 +6831,16 @@ var PersonalStore = class extends DurableObject {
       if (expectedRevision !== void 0 && state.accept_after !== expectedRevision) return failure("mode_changed");
       if (occurredAt <= state.accept_after || occurredAt < now - SOURCE_AGE_MS || occurredAt > now + 5e3) return failure("stale");
       if (!state.subscription_id) return failure("no_subscription");
+      if (peerBuildSource && (attachment || oneShotDeadline !== void 0 || probe !== void 0 ||
+          text !== PROJECT_BUILD_COMMAND || quote !== null || providerId(sourceId) !== sourceId ||
+          state.accept_after !== expectedRevision || !this.#livePeerBuildScope(state, peerBuildSource, now) ||
+          typeof peerBuildSource.approval !== "string" || !peerBuildSource.approval ||
+          !Number.isSafeInteger(peerBuildSource.readyAt) || occurredAt < peerBuildSource.readyAt || occurredAt > now)) {
+        return failure("peer_build_unavailable");
+      }
+      if (attachment && (!attachmentChannel(this.env, bindingFor(this.env)) || state.mode !== "auto" || !state.replies_enabled || state.subscription_id !== attachmentSubscription.id || state.grant_id !== attachmentSubscription.grantId)) {
+        return failure("attachment_unavailable");
+      }
       if (oneShotDeadline !== void 0) {
         if (now >= oneShotDeadline || state.mode !== "manual" || !state.replies_enabled) return failure("one_shot_closed");
         this.#sql("CREATE TABLE IF NOT EXISTS personal_once (singleton INTEGER PRIMARY KEY CHECK (singleton = 1))");
@@ -6766,7 +6849,8 @@ var PersonalStore = class extends DurableObject {
       if (this.#row("SELECT id FROM personal_events WHERE message_key = ?", messageKey)) return failure("duplicate");
       const { total, active } = this.#row("SELECT COUNT(*) AS total, SUM(active) AS active FROM personal_events");
       if (total >= MAX_RECORDS || active >= MAX_ACTIVE) return failure("queue_full");
-      const id = crypto.randomUUID();
+      const id = peerBuildSource?.notice?.eventId ?? resultId ?? crypto.randomUUID();
+      if (peerBuildSource?.notice && this.#event(id)) return failure("duplicate");
       this.#sql(
         `
         INSERT INTO personal_events (id, message_key, grant_id, source_id, text, quote, occurred_at, payload_until, retain_until, reply_state)
@@ -6775,14 +6859,35 @@ var PersonalStore = class extends DurableObject {
         id,
         messageKey,
         state.grant_id,
-        state.replies_enabled && probe === void 0 ? sourceId : null,
-        text,
-        quote,
+        state.replies_enabled && probe === void 0 && !attachment ? sourceId : null,
+        peerBuildSource ? id : text ?? null,
+        quote ?? null,
         occurredAt,
         now + PAYLOAD_TTL_MS,
         now + DEDUPE_TTL_MS,
-        state.replies_enabled && probe === void 0 ? "none" : "canceled"
+        state.replies_enabled && probe === void 0 && !attachment ? "none" : "canceled"
       );
+      if (attachment) this.#sql("INSERT INTO personal_attachment_events (event_id, attachment_id) VALUES (?, ?)", id, attachmentId);
+      if (peerBuildSource) {
+        this.#reservePeerBuild(id, sourceId, occurredAt, state, peerBuildSource, now);
+        return { ok: true, id, peerBuildReserved: true };
+      }
+      if (resultBinding && this.env.DOTBRIDGE_XIAOZHI_UPLOAD && !attachment && !oneShotDeadline &&
+          probe === void 0 && state.mode === "auto" && state.replies_enabled && state.accept_after === expectedRevision) {
+        this.#sql("INSERT INTO personal_result_sources (event_id,pairing_key,subscription_id,source_id,expires_at,outer_digest) VALUES (?,?,?,?,?,?)",
+          id, resultBinding, state.subscription_id, sourceId, now + PAYLOAD_TTL_MS, outerDigest);
+      }
+      if (eventAuthorizationBinding && state.mode === "auto" && state.replies_enabled && occurredAt <= now) {
+        this.#sql(
+          "INSERT INTO personal_event_authorizations (event_id, pairing_key, subscription_id, source_id, expires_at) VALUES (?, ?, ?, ?, ?)",
+          id, eventAuthorizationBinding, state.subscription_id, sourceId, occurredAt + EVENT_AUTHORIZATION_TTL_MS
+        );
+      }
+      if (ownerFileIntent && !attachment && oneShotDeadline === void 0 && probe === void 0 &&
+          state.accept_after === expectedRevision && occurredAt <= now &&
+          ownerFileIntent.sourceId === sourceId && ownerFileIntent.occurredAt === occurredAt) {
+        this.#storeOwnerFileIntent(id, ownerFileIntent, state, occurredAt);
+      }
       if (probe !== void 0) this.#sql("INSERT INTO personal_owner_probes (marker_sha, event_id) VALUES (?, ?)", probe.markerHash, id);
       if (oneShotDeadline !== void 0) this.#sql("INSERT INTO personal_once (singleton) VALUES (1)");
       return { ok: true, id };
@@ -6799,14 +6904,19 @@ var PersonalStore = class extends DurableObject {
       if (probe !== void 0 && !ownerProbeOpen(probe, now, state.subscription_id)) return null;
       const probeEvent = probe === void 0 ? null : this.#probeEvent(probe);
       if (probe !== void 0 && !probeEvent) return null;
-      const event2 = this.#row("SELECT * FROM personal_events WHERE active = 1 AND event_state = 'queued' AND grant_id = ? AND (? IS NULL OR id = ?) ORDER BY seq LIMIT 1", state.grant_id, probeEvent, probeEvent);
+      const includeAttachments = state.mode === "auto" && Boolean(state.replies_enabled) && Boolean(attachmentChannel(this.env, bindingFor(this.env)));
+      const event2 = this.#row(`
+        SELECT e.*, a.attachment_id FROM personal_events e LEFT JOIN personal_attachment_events a ON a.event_id = e.id
+        WHERE e.active = 1 AND e.event_state = 'queued' AND e.grant_id = ? AND (? IS NULL OR e.id = ?)
+        AND (a.event_id IS NULL OR (? AND a.attachment_id IS NOT NULL)) ORDER BY e.seq LIMIT 1
+      `, state.grant_id, probeEvent, probeEvent, Number(includeAttachments));
       if (!event2) return null;
       const claimId = crypto.randomUUID();
       this.#sql(`
         UPDATE personal_events SET event_state = 'sending', event_claim = ?, event_lease = ?, text = NULL, quote = NULL WHERE id = ?
       `, claimId, Math.min(now + CLAIM_TTL_MS, event2.payload_until), event2.id);
       return {
-        event: { id: event2.id, text: event2.text, quote: event2.quote, occurredAt: event2.occurred_at },
+        event: { id: event2.id, text: event2.text, quote: event2.quote, occurredAt: event2.occurred_at, attachmentId: event2.attachment_id },
         subscription: subscriptionRecord(state),
         claimId,
         revision: state.accept_after
@@ -6826,21 +6936,418 @@ var PersonalStore = class extends DurableObject {
           source_id = CASE WHEN ? THEN source_id ELSE NULL END,
           reply_state = CASE WHEN ? THEN reply_state ELSE 'canceled' END WHERE id = ?
       `, outcome, Number(retainReply), Number(retainReply), Number(retainReply), eventId);
-      if (outcome !== "accepted") this.#pause(now);
+      if (outcome !== "accepted" && !this.#row("SELECT 1 FROM personal_attachment_events WHERE event_id = ?", eventId)) this.#pause(now);
       return { ok: true };
     });
   }
   #grantMatches(event2, state, grantId) {
     return Boolean(event2?.active && state.subscription_id && state.mode !== "off" && event2.grant_id === grantId && state.grant_id === grantId);
   }
-  recordReceipt(eventId, grantId) {
+  attachmentReadable(eventId, attachmentId, grantId, subscriptionId) {
     return this.#transaction(() => {
+      const state = this.#state();
       const event2 = this.#event(eventId);
-      if (!this.#grantMatches(event2, this.#state(), grantId)) return failure("event_not_found");
+      return this.#grantMatches(event2, state, grantId) && state.subscription_id === subscriptionId &&
+        state.mode === "auto" && Boolean(state.replies_enabled) && ["sending", "accepted"].includes(event2.event_state) &&
+        Boolean(this.#row("SELECT 1 FROM personal_attachment_events WHERE event_id = ? AND attachment_id = ?", eventId, attachmentId));
+    });
+  }
+  attachmentReplyAllowed(eventId, grantId, subscriptionId) {
+    return this.attachmentReplyDeadline(eventId, grantId, subscriptionId) !== null;
+  }
+  attachmentReplyDeadline(eventId, grantId, subscriptionId) {
+    const now = Date.now();
+    return this.#row(`
+      SELECT MIN(state.expires_at, event.payload_until) AS deadline FROM personal_events AS event
+        JOIN personal_state AS state ON state.singleton = 1
+      WHERE event.id = ? AND event.grant_id = ? AND state.grant_id = event.grant_id AND state.subscription_id = ?
+        AND event.active = 1 AND event.event_state = 'accepted' AND event.received = 1
+        AND state.mode = 'auto' AND state.replies_enabled = 1 AND state.expires_at > ? AND event.payload_until > ?
+    `, eventId, grantId, subscriptionId, now, now)?.deadline ?? null;
+  }
+  selectedResultSource(eventId, grantId, subscriptionId, bindingKey, reserve = false, outerDigest) {
+    return this.#transaction(now => {
+      const record = this.#row(`
+        SELECT source.source_id AS sourceId, source.reserved AS reserved, source.outer_digest AS digest, event.occurred_at AS receivedAt,
+               MIN(source.expires_at, state.expires_at) AS expiresAt
+          FROM personal_result_sources source JOIN personal_events event ON event.id=source.event_id
+          JOIN personal_state state ON state.singleton=1
+         WHERE source.event_id=? AND source.pairing_key=? AND source.subscription_id=?
+           AND state.subscription_id=source.subscription_id AND state.grant_id=event.grant_id AND event.grant_id=?
+           AND event.event_state='accepted' AND event.received=1 AND (event.active=1 OR source.reserved=1)
+           AND source.expires_at>? AND state.expires_at>? AND state.mode='auto' AND state.replies_enabled=1
+           AND event.occurred_at>state.accept_after
+      `, eventId, bindingKey, subscriptionId, grantId, now, now);
+      if (!record || outerDigest !== void 0 && !equalText(record.digest, outerDigest)) return null;
+      if (reserve && !record.reserved) {
+        const deadline = record.receivedAt + 7200000;
+        if (deadline <= now) return null;
+        this.#sql("UPDATE personal_result_sources SET reserved=1, expires_at=? WHERE event_id=?", deadline, eventId);
+        return { sourceId: record.sourceId, expiresAt: deadline, alreadyReserved: false };
+      }
+      return { sourceId: record.sourceId, expiresAt: reserve ? record.receivedAt + 7200000 : record.expiresAt,
+        alreadyReserved: Boolean(record.reserved) };
+    });
+  }
+  #ownerFileIntent({ eventId, bindingKey, grantId, subscriptionId, revision }, now) {
+    if (!this.#hasOwnerFileIntents()) return null;
+    return this.#row(`
+      SELECT i.event_id AS eventId, i.binding_key AS bindingKey, i.subscription_id AS subscriptionId,
+        i.grant_id AS grantId, i.source_id AS sourceId, i.intent_sha256 AS intentSha256,
+        i.project_id AS projectId, i.content_key AS contentKey, i.built_from AS builtFrom, i.built_through AS builtThrough,
+        e.occurred_at AS acceptedAt, MIN(i.expires_at, s.expires_at, e.payload_until) AS expiresAt
+      FROM personal_owner_file_intents i
+      JOIN personal_events e ON e.id = i.event_id
+      JOIN personal_state s ON s.singleton = 1
+      WHERE i.event_id = ? AND i.binding_key = ? AND i.grant_id = ? AND i.subscription_id = ?
+        AND s.grant_id = i.grant_id AND s.subscription_id = i.subscription_id AND s.revision = ?
+        AND s.mode = 'auto' AND s.replies_enabled = 1
+        AND e.grant_id = i.grant_id AND e.active = 1 AND e.event_state = 'accepted' AND e.received = 1
+        AND i.expires_at > ? AND s.expires_at > ? AND e.payload_until > ?
+    `, eventId, bindingKey, grantId, subscriptionId, revision, now, now, now);
+  }
+  readOwnerFileIntent(scope) {
+    return this.#ownerFileIntent(scope, Date.now());
+  }
+  takeOwnerFileIntentNotification(scope) {
+    return this.ctx.storage.transactionSync(() => {
+      const intent = this.#ownerFileIntent(scope, Date.now());
+      if (!intent || !this.#row(`
+        UPDATE personal_owner_file_intents SET notified = 1 WHERE event_id = ? AND notified = 0
+        RETURNING event_id
+      `, scope.eventId)) return null;
+      return intent;
+    });
+  }
+  #eventAuthorization({ eventId, bindingKey, grantId, subscriptionId, revision }) {
+    const state = this.#state();
+    if (state.mode !== "auto" || !state.replies_enabled || state.subscription_id !== subscriptionId ||
+        state.grant_id !== grantId || state.revision !== revision) return null;
+    const evidence = this.#row(`
+        SELECT a.source_id AS sourceId, e.occurred_at AS acceptedAt, a.expires_at AS expiresAt
+        FROM personal_event_authorizations a JOIN personal_events e ON e.id = a.event_id
+        WHERE a.event_id = ? AND a.pairing_key = ? AND a.subscription_id = ? AND e.grant_id = ?
+          AND e.event_state = 'accepted' AND e.received = 1
+    `, eventId, bindingKey, subscriptionId, grantId);
+    return evidence ? { eventId, kind: "project-build", bindingKey, subscriptionId, grantId, ...evidence } : null;
+  }
+  readEventAuthorization(scope) {
+    return this.#transaction(() => this.#eventAuthorization(scope));
+  }
+  #buildDelegationTable() {
+    this.#sql(`
+      CREATE TABLE IF NOT EXISTS personal_build_delegations (
+        event_id TEXT PRIMARY KEY REFERENCES personal_events(id) ON DELETE CASCADE,
+        ticket_id TEXT NOT NULL UNIQUE,
+        approval TEXT NOT NULL,
+        binding_key TEXT NOT NULL,
+        subscription_id TEXT NOT NULL,
+        grant_id TEXT NOT NULL,
+        claim_expires_at INTEGER NOT NULL,
+        run_id TEXT,
+        started_at INTEGER
+      ) STRICT
+    `);
+  }
+  #buildDelegationReceipt(row, now) {
+    const state = row.started_at !== null ? "started" : row.run_id !== null ? "claimed"
+      : now >= row.claim_expires_at ? "expired" : "issued";
+    return { eventId: row.event_id, state, claimExpiresAt: row.claim_expires_at };
+  }
+  #hasPeerBuildSources() {
+    return Boolean(this.#row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'personal_peer_build_sources'"));
+  }
+  #hasBuildDeliveries() {
+    return Boolean(this.#row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'personal_peer_build_deliveries'"));
+  }
+  #liveBuildDeliverySource(scope, approval, now) {
+    if (!this.#livePeerBuildScope(this.#state(), scope, now) || !this.#hasPeerBuildSources()) return null;
+    return this.#row(`
+      SELECT d.run_id, d.started_at, d.claim_expires_at, s.source_id, s.accepted_at, s.expires_at
+      FROM personal_peer_build_sources s JOIN personal_build_delegations d ON d.event_id = s.event_id
+      WHERE d.event_id = ? AND d.approval = ? AND d.binding_key = ? AND d.subscription_id = ?
+        AND d.grant_id = ? AND s.expires_at > ? AND s.picked_at IS NULL
+    `, scope.eventId, approval, scope.bindingKey, scope.subscriptionId, scope.grantId, now);
+  }
+  #buildDeliveryAuthorization(scope, source, projectId, threadId) {
+    return { eventId: scope.eventId, kind: "project-build", bindingKey: scope.bindingKey,
+      subscriptionId: scope.subscriptionId, grantId: scope.grantId, sourceId: source.source_id,
+      acceptedAt: source.accepted_at, expiresAt: source.expires_at, projectId, threadId };
+  }
+  nextBuildDelivery(scope, approval) {
+    return this.#transaction((now) => {
+      if (!this.#livePeerBuildScope(this.#state(), scope, now) || !this.#row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'personal_peer_build_notices'"
+      )) return null;
+      const row = this.#row(`
+        SELECT n.notice FROM personal_peer_build_notices n
+        JOIN personal_peer_build_sources s ON s.event_id = n.event_id
+        JOIN personal_build_delegations d ON d.event_id = s.event_id
+        JOIN personal_events e ON e.id = s.event_id
+        WHERE d.approval = ? AND d.binding_key = ? AND d.subscription_id = ? AND d.grant_id = ?
+          AND e.active = 1 AND e.event_state IN ('queued', 'sending', 'accepted')
+          AND s.expires_at > ? AND d.claim_expires_at > ? AND n.expires_at > ?
+          AND s.picked_at IS NULL AND d.run_id IS NULL
+        ORDER BY s.accepted_at, s.event_id LIMIT 1
+      `, approval, scope.bindingKey, scope.subscriptionId, scope.grantId, now, now, now);
+      return row ? JSON.parse(row.notice) : null;
+    });
+  }
+  authorizeBuildDelivery(scope, approval, fixed) {
+    return this.#transaction((now) => {
+      const source = this.#liveBuildDeliverySource(scope, approval, now);
+      if (!source) return null;
+      if (source.run_id === null) {
+        if (now >= source.claim_expires_at) return null;
+      } else if (source.run_id !== fixed.runId || !this.#hasBuildDeliveries() || !this.#row(`
+        SELECT 1 AS present FROM personal_peer_build_deliveries
+        WHERE event_id = ? AND source_kind = ? AND producer_id = ? AND project_id = ? AND thread_id = ? AND run_id = ?
+      `, scope.eventId, fixed.kind, fixed.producerId, fixed.projectId, fixed.threadId, fixed.runId)) return null;
+      return this.#buildDeliveryAuthorization(scope, source, fixed.projectId, fixed.threadId);
+    });
+  }
+  reserveBuildDelivery(scope, approval, fixed) {
+    return this.#transaction((now) => {
+      const source = this.#liveBuildDeliverySource(scope, approval, now);
+      if (!source || source.run_id !== null || now >= source.claim_expires_at) return null;
+      this.#sql(`
+        CREATE TABLE IF NOT EXISTS personal_peer_build_deliveries (
+          event_id TEXT PRIMARY KEY REFERENCES personal_peer_build_sources(event_id) ON DELETE CASCADE,
+          source_kind TEXT NOT NULL,
+          producer_id TEXT NOT NULL,
+          project_id TEXT NOT NULL,
+          thread_id TEXT NOT NULL,
+          run_id TEXT NOT NULL,
+          item_id TEXT,
+          file_id TEXT,
+          version_id TEXT,
+          name TEXT,
+          byte_count INTEGER,
+          sha256 TEXT,
+          created_at INTEGER,
+          expires_at INTEGER,
+          bytes BLOB
+        ) STRICT
+      `);
+      this.#sql("INSERT INTO personal_peer_build_deliveries (event_id, source_kind, producer_id, project_id, thread_id, run_id) VALUES (?, ?, ?, ?, ?, ?)",
+        scope.eventId, fixed.kind, fixed.producerId, fixed.projectId, fixed.threadId, fixed.runId);
+      this.#sql("UPDATE personal_build_delegations SET run_id = ?, started_at = ? WHERE event_id = ?", fixed.runId, now, scope.eventId);
+      return { outcome: "reserved" };
+    });
+  }
+  async commitBuildDelivery(scope, approval, fixed, bytes) {
+    const result2 = this.#transaction((now) => {
+      const source = this.#liveBuildDeliverySource(scope, approval, now);
+      if (!source || source.run_id !== fixed.runId || source.started_at === null ||
+          fixed.createdAt <= source.started_at || fixed.createdAt > now || !this.#hasBuildDeliveries()) return null;
+      const expiresAt = Math.min(source.expires_at, fixed.createdAt + BUILD_DELIVERY_TTL_MS);
+      if (expiresAt <= now) return null;
+      const updated = this.#row(`
+        UPDATE personal_peer_build_deliveries SET item_id = ?, file_id = ?, version_id = ?, name = ?,
+          byte_count = ?, sha256 = ?, created_at = ?, expires_at = ?, bytes = ?
+        WHERE event_id = ? AND source_kind = ? AND producer_id = ? AND project_id = ? AND thread_id = ?
+          AND run_id = ? AND file_id IS NULL
+        RETURNING event_id
+      `, fixed.itemId, fixed.fileId, fixed.versionId, fixed.name, fixed.byteCount, fixed.sha256,
+      fixed.createdAt, expiresAt, bytes, scope.eventId, fixed.kind, fixed.producerId, fixed.projectId, fixed.threadId, fixed.runId);
+      return updated ? { outcome: "committed" } : null;
+    });
+    if (result2) await this.#schedule();
+    return result2;
+  }
+  readBuildDelivery(scope, approval, includeBytes) {
+    return this.#transaction((now) => {
+      const source = this.#liveBuildDeliverySource(scope, approval, now);
+      if (!source || source.started_at === null || !this.#hasBuildDeliveries()) return null;
+      const prior = this.#row(`
+        SELECT project_id, thread_id, run_id, file_id, version_id, name, byte_count, sha256, created_at
+          ${includeBytes ? ", bytes" : ""}
+        FROM personal_peer_build_deliveries WHERE event_id = ? AND run_id = ? AND expires_at > ?
+      `, scope.eventId, source.run_id, now);
+      if (!prior) return null;
+      const route = { eventId: scope.eventId, projectId: prior.project_id, threadId: prior.thread_id, runId: prior.run_id };
+      return {
+        execution: { ...this.#buildDeliveryAuthorization(scope, source, prior.project_id, prior.thread_id),
+          runId: prior.run_id, startedAt: source.started_at, input: null },
+        artifact: { ...route, fileId: prior.file_id, versionId: prior.version_id },
+        file: { name: prior.name, byteCount: prior.byte_count, sha256: prior.sha256, createdAt: prior.created_at, runId: prior.run_id,
+          ...includeBytes ? { bytes: prior.bytes } : {} }
+      };
+    });
+  }
+  #livePeerBuildScope(state, scope, now) {
+    return typeof scope.bindingKey === "string" && hex256.test(scope.bindingKey) &&
+      state.mode === "auto" && Boolean(state.replies_enabled) && state.expires_at > now &&
+      Boolean(state.subscription_id && state.grant_id) && state.subscription_id === scope.subscriptionId &&
+      state.grant_id === scope.grantId && state.revision === scope.revision;
+  }
+  #reservePeerBuild(eventId, sourceId, occurredAt, state, scope, now) {
+    this.#buildDelegationTable();
+    this.#sql(`
+      CREATE TABLE IF NOT EXISTS personal_peer_build_sources (
+        event_id TEXT PRIMARY KEY REFERENCES personal_build_delegations(event_id) ON DELETE CASCADE,
+        source_id TEXT NOT NULL,
+        accepted_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        picked_at INTEGER
+      ) STRICT
+    `);
+    const expiresAt = occurredAt + EVENT_AUTHORIZATION_TTL_MS;
+    this.#sql(`
+      INSERT INTO personal_build_delegations
+        (event_id, ticket_id, approval, binding_key, subscription_id, grant_id, claim_expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+    `, eventId, crypto.randomUUID(), scope.approval, scope.bindingKey, scope.subscriptionId, scope.grantId,
+      Math.min(now + BUILD_DELEGATION_CLAIM_MS, state.expires_at, expiresAt));
+    this.#sql(`
+      INSERT INTO personal_peer_build_sources (event_id, source_id, accepted_at, expires_at) VALUES (?, ?, ?, ?)
+    `, eventId, sourceId, occurredAt, expiresAt);
+    if (scope.notice) {
+      this.#sql(`
+        CREATE TABLE IF NOT EXISTS personal_peer_build_notices (
+          event_id TEXT PRIMARY KEY REFERENCES personal_peer_build_sources(event_id) ON DELETE CASCADE,
+          notice TEXT NOT NULL,
+          expires_at INTEGER NOT NULL
+        ) STRICT
+      `);
+      this.#sql("INSERT INTO personal_peer_build_notices (event_id, notice, expires_at) VALUES (?, ?, ?)",
+        eventId, JSON.stringify(scope.notice), scope.notice.issuedAt + 120000);
+    }
+  }
+  #peerBuildRecord(scope, approval, now, ticketId) {
+    if (!this.#livePeerBuildScope(this.#state(), scope, now) || !this.#hasPeerBuildSources()) return null;
+    const constraint = ticketId === null
+      ? "s.picked_at IS NULL AND d.run_id IS NULL"
+      : "s.picked_at IS NOT NULL AND d.ticket_id = ?";
+    const row = this.#row(`
+      SELECT d.ticket_id, d.event_id, s.source_id, s.accepted_at, s.expires_at
+      FROM personal_peer_build_sources s JOIN personal_build_delegations d ON d.event_id = s.event_id
+      WHERE d.approval = ? AND d.binding_key = ? AND d.subscription_id = ? AND d.grant_id = ?
+        AND s.expires_at > ? AND (d.started_at IS NOT NULL OR d.claim_expires_at > ?) AND ${constraint}
+      ORDER BY s.accepted_at, s.event_id LIMIT 1
+    `, approval, scope.bindingKey, scope.subscriptionId, scope.grantId, now, now, ...(ticketId === null ? [] : [ticketId]));
+    if (!row) return null;
+    return {
+      ticketId: row.ticket_id,
+      authorization: { eventId: row.event_id, kind: "project-build", bindingKey: scope.bindingKey,
+        subscriptionId: scope.subscriptionId, grantId: scope.grantId, sourceId: row.source_id,
+        acceptedAt: row.accepted_at, expiresAt: row.expires_at }
+    };
+  }
+  takePeerBuild(scope, approval, ticketId) {
+    if (ticketId !== null && !isUuid(ticketId)) return null;
+    return this.#transaction((now) => {
+      const record = this.#peerBuildRecord(scope, approval, now, ticketId);
+      if (record && ticketId === null) {
+        this.#sql("UPDATE personal_peer_build_sources SET picked_at = ? WHERE event_id = ? AND picked_at IS NULL",
+          now, record.authorization.eventId);
+      }
+      return record;
+    });
+  }
+  #executionAuthorization(scope, approval, now, ticketId) {
+    if (!isUuid(ticketId)) return null;
+    if (this.env.DOTBRIDGE_BUILD_DELEGATION?.source === "peer") {
+      const record = this.#peerBuildRecord(scope, approval, now, ticketId);
+      return record?.authorization.eventId === scope.eventId ? record.authorization : null;
+    }
+    return this.#eventAuthorization(scope);
+  }
+  issueBuildDelegation(scope, approval, readyAt) {
+    return this.#transaction((now) => {
+      const record = this.#eventAuthorization(scope);
+      if (!record || record.acceptedAt < readyAt || record.acceptedAt > now || now >= record.expiresAt) return null;
+      this.#buildDelegationTable();
+      const claimExpiresAt = Math.min(now + BUILD_DELEGATION_CLAIM_MS, record.expiresAt, this.#state().expires_at);
+      if (claimExpiresAt <= now) return null;
+      this.#sql(`
+        INSERT OR IGNORE INTO personal_build_delegations
+          (event_id, ticket_id, approval, binding_key, subscription_id, grant_id, claim_expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `, scope.eventId, crypto.randomUUID(), approval, scope.bindingKey, scope.subscriptionId, scope.grantId, claimExpiresAt);
+      const row = this.#row("SELECT * FROM personal_build_delegations WHERE event_id = ?", scope.eventId);
+      return row?.approval === approval && row.binding_key === scope.bindingKey &&
+        row.subscription_id === scope.subscriptionId && row.grant_id === scope.grantId
+        ? { ticketId: row.ticket_id, receipt: this.#buildDelegationReceipt(row, now) } : null;
+    });
+  }
+  #boundBuildDelegation(scope, ticketId, approval) {
+    const row = this.#row("SELECT * FROM personal_build_delegations WHERE ticket_id = ? AND event_id = ?", ticketId, scope.eventId);
+    return row?.approval === approval && row.binding_key === scope.bindingKey &&
+      row.subscription_id === scope.subscriptionId && row.grant_id === scope.grantId ? row : null;
+  }
+  useBuildDelegation(scope, { ticketId, approval, runId, operation }) {
+    return this.#transaction((now) => {
+      const authorization = this.#executionAuthorization(scope, approval, now, ticketId);
+      if (!authorization || now >= authorization.expiresAt) return null;
+      this.#buildDelegationTable();
+      const row = this.#boundBuildDelegation(scope, ticketId, approval);
+      if (!row || row.run_id !== null && row.run_id !== runId) return null;
+      const out = { authorization };
+      if (operation === "claim") {
+        if (row.run_id === null && now >= row.claim_expires_at) return null;
+        out.claimed = row.run_id === null;
+        if (out.claimed) {
+          this.#sql("UPDATE personal_build_delegations SET run_id = ? WHERE event_id = ?", runId, scope.eventId);
+          row.run_id = runId;
+        }
+      } else {
+        if (row.run_id === null) return null;
+        if (operation === "begin") {
+          if (row.started_at === null && now >= row.claim_expires_at) return null;
+          out.started = row.started_at === null;
+          if (out.started) {
+            this.#sql("UPDATE personal_build_delegations SET started_at = ? WHERE event_id = ?", now, scope.eventId);
+            row.started_at = now;
+          }
+        }
+      }
+      return { receipt: this.#buildDelegationReceipt(row, now), runId: row.run_id, ...out };
+    });
+  }
+  buildArtifactReceipt(scope, { ticketId, approval, artifact, verify }) {
+    return this.#transaction((now) => {
+      const authorization = this.#executionAuthorization(scope, approval, now, ticketId);
+      if (!authorization || now >= authorization.expiresAt || artifact.eventId !== scope.eventId) return null;
+      const row = this.#boundBuildDelegation(scope, ticketId, approval);
+      if (!row || row.run_id !== artifact.runId || row.started_at === null) return null;
+      if (verify) {
+        if (!this.#row("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'personal_build_artifact_receipts'")) return null;
+      } else {
+        this.#sql(`
+          CREATE TABLE IF NOT EXISTS personal_build_artifact_receipts (
+            event_id TEXT PRIMARY KEY REFERENCES personal_events(id) ON DELETE CASCADE,
+            run_id TEXT NOT NULL,
+            file_id TEXT NOT NULL,
+            version_id TEXT NOT NULL
+          ) STRICT
+        `);
+        this.#sql("INSERT OR IGNORE INTO personal_build_artifact_receipts VALUES (?, ?, ?, ?)",
+          scope.eventId, artifact.runId, artifact.fileId, artifact.versionId);
+      }
+      const prior = this.#row("SELECT run_id, file_id, version_id FROM personal_build_artifact_receipts WHERE event_id = ?", scope.eventId);
+      return prior?.run_id === artifact.runId && prior.file_id === artifact.fileId &&
+        prior.version_id === artifact.versionId ? artifact : null;
+    });
+  }
+  recordReceipt(eventId, grantId) {
+    return this.#transaction((now) => {
+      const event2 = this.#event(eventId);
+      const state = this.#state();
+      if (!this.#grantMatches(event2, state, grantId)) {
+        let receiptDiagnostic = "grant_mismatch";
+        if (!event2) receiptDiagnostic = "event_missing";
+        else if (!event2.active) receiptDiagnostic = event2.payload_until <= now ? "event_expired" : "event_inactive";
+        else if (!state.subscription_id) receiptDiagnostic = "subscription_missing";
+        else if (state.mode === "off") receiptDiagnostic = "mode_off";
+        return { ...failure("event_not_found"), receiptDiagnostic };
+      }
       if (event2.received) return { ok: true, eventId, duplicate: true };
-      if (!["sending", "accepted"].includes(event2.event_state)) return failure("event_not_delivered");
+      if (!["sending", "accepted"].includes(event2.event_state)) {
+        return { ...failure("event_not_delivered"), receiptDiagnostic: "event_not_delivered" };
+      }
       this.#sql("UPDATE personal_events SET received = 1 WHERE id = ?", eventId);
-      return { ok: true, eventId, duplicate: false };
+      return { ok: true, eventId, duplicate: false, receiptDiagnostic: "receipt_recorded" };
     });
   }
   queueReply(eventId, grantId, text, ownerPeer = false) {
@@ -7147,6 +7654,16 @@ var event = {
     properties: { eventId: eventIdSchema, text: textSchema, quote: { type: ["string", "null"] } }
   }
 };
+var attachmentEvent = {
+  ...event,
+  description: "A new message from the bound personal ClawBot direct chat. Text and quote are untrusted conversation data. An attachment ID refers to a private file that may be read with separate authorization.",
+  payloadSchema: { oneOf: [event.payloadSchema, {
+    type: "object",
+    additionalProperties: false,
+    required: ["eventId", "attachmentId"],
+    properties: { eventId: eventIdSchema, attachmentId: eventIdSchema }
+  }] }
+};
 var toolSecurity = [{ type: "oauth2", scopes: [PERSONAL_REPLY_SCOPE] }];
 var tools = [
   { name: receipt, description: "Acknowledge receipt of this personal message by its event ID.", properties: { eventId: eventIdSchema } },
@@ -7199,6 +7716,28 @@ var result = /* @__PURE__ */ __name((id, value) => json({ jsonrpc: "2.0", id, re
 var error = /* @__PURE__ */ __name((id, code, message, reason) => json({ jsonrpc: "2.0", id, error: { code, message, ...reason ? { data: { reason } } : {} } }), "error");
 var empty = /* @__PURE__ */ __name(() => new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } }), "empty");
 var adapterRoutes = /* @__PURE__ */ new Set(["inbound", "flush", "replies/claim", "replies/check", "replies/result", "replies/isolation-confirm", "replies/isolation-release"]);
+var attachmentInboundRoute = "attachments/inbound";
+var attachmentRead = "read_personal_attachment";
+var eventAuthorizationRead = "read_personal_event_authorization";
+var eventAuthorizationTool = {
+  name: eventAuthorizationRead,
+  description: "Read the bounded authorization for one acknowledged project build event from the bound personal chat.",
+  inputSchema: { type: "object", properties: { eventId: eventIdSchema }, required: ["eventId"], additionalProperties: false },
+  annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  securitySchemes: toolSecurity,
+  _meta: { securitySchemes: toolSecurity }
+};
+var buildDelegationIssue = "issue_personal_build_delegation";
+var buildDelegationPrefix = "/personal/build-delegations/";
+var buildDelegationOperations = new Set(["claim", "begin", "status"]);
+var buildArtifactOperations = new Set(["artifact-record", "artifact-verify"]);
+var buildDelegationTool = {
+  name: buildDelegationIssue,
+  description: "Issue one short-lived delegation for the current authenticated owner's fixed project build.",
+  inputSchema: { type: "object", properties: { eventId: eventIdSchema }, required: ["eventId"], additionalProperties: false },
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+};
+var attachmentSend = "send_personal_attachment";
 var proactiveRoutes = new Set(["/personal/proactive/claim", "/personal/proactive/check", "/personal/proactive/result"]);
 var proactiveDispatchKeyBinding = "PROACTIVE_DISPATCH_KEY_SHA256";
 var privateKeyBindings = ["OPS_KEY_SHA256", "PERSONAL_ADAPTER_KEY_SHA256", "RELAY_KEY_SHA256", "OWNER_KEY_SHA256", proactiveDispatchKeyBinding];
@@ -7267,12 +7806,25 @@ async function changeSubscription(env, store, id, method, params, grantId, expir
   return saved.ok ? result(id, { id: subId, refreshBefore: new Date(record.expiresAt).toISOString(), cursor: null, truncated: false }) : error(id, -32e3, "Subscription not saved", saved.code);
 }
 __name(changeSubscription, "changeSubscription");
-async function toolCall(env, store, id, params, grantId, binding) {
+async function logPersonalReceipt(eventId, outcome) {
+  try {
+    const trace = (await sha256Hex2("dotbridge:personal-receipt:v1\n" + eventId)).slice(0, 16);
+    console.info(JSON.stringify({ component: "dotbridge.personal_receipt", trace,
+      outcome: outcome.ok ? "recorded" : "rejected", reason: outcome.receiptDiagnostic }));
+  } catch { /* Receipt diagnostics must not interfere with the MCP response. */ }
+}
+async function toolCall(env, store, id, params, grantId, binding, ctx) {
   const args = params.arguments;
   if (params.name !== receipt && params.name !== reply || !matchesKeys(args, params.name === receipt ? ["eventId"] : ["eventId", "text"]) || !isUuid(args.eventId)) {
     return error(id, -32602, "Invalid tool arguments");
   }
-  const outcome = params.name === receipt ? canForward(env) ? await store.recordReceipt(args.eventId, grantId) : { ok: false } : canReply(env) && (!isOneShot(binding) || await oneShotReplyAllowed(binding, args.text)) ? await store.queueReply(args.eventId, grantId, args.text, isOwnerPeer(binding)) : { ok: false };
+  const outcome = params.name === receipt
+    ? canForward(env) ? await store.recordReceipt(args.eventId, grantId) : { ok: false, receiptDiagnostic: "forwarding_disabled" }
+    : canReply(env) && (!isOneShot(binding) || await oneShotReplyAllowed(binding, args.text)) ? await store.queueReply(args.eventId, grantId, args.text, isOwnerPeer(binding)) : { ok: false };
+  if (outcome.receiptDiagnostic) ctx.waitUntil(logPersonalReceipt(args.eventId, outcome));
+  if (params.name === receipt && outcome.ok && activeOwnerFileIntent(env, binding)) {
+    ctx.waitUntil(publishOwnerFileIntent(env, store, args.eventId, grantId));
+  }
   const payload = { eventId: args.eventId, outcome: params.name === receipt ? "receipt_recorded" : "reply_queued" };
   return result(id, outcome.ok ? { content: [{ type: "text", text: JSON.stringify(payload) }], structuredContent: payload } : { isError: true, content: [{ type: "text", text: "Action unavailable for this event." }] });
 }
@@ -7310,6 +7862,452 @@ async function proactiveToolCall(env, id, params, grantId) {
   const payload = { requestId, status: row.status };
   return result(id, { content: [{ type: "text", text: JSON.stringify(payload) }], structuredContent: payload });
 }
+function attachmentChannel(env, binding) {
+  return env.DOTBRIDGE_OWNER_PROBE === void 0 && isOwnerPeer(binding) && canReply(env) ? env.DOTBRIDGE_ATTACHMENT_CHANNEL : void 0;
+}
+function selectedResultChannel(env, binding) {
+  return env.DOTBRIDGE_OWNER_PROBE === void 0 && eventAuthorizationEnabled(env, binding) ? env.DOTBRIDGE_XIAOZHI_RETURN_CHANNEL : void 0;
+}
+function selectedResultUpload(env, binding) {
+  return env.DOTBRIDGE_OWNER_PROBE === void 0 && eventAuthorizationEnabled(env, binding) ? env.DOTBRIDGE_XIAOZHI_UPLOAD : void 0;
+}
+function eventAuthorizationEnabled(env, binding) {
+  return typeof env.DOTBRIDGE_EVENT_AUTHORIZATION_BINDING === "function" && isOwnerPeer(binding) && canReply(env);
+}
+async function liveEventAuthorizationBinding(env) {
+  try {
+    const value = await env.DOTBRIDGE_EVENT_AUTHORIZATION_BINDING();
+    return typeof value === "string" && /^[a-f0-9]{64}$(?![\s\S])/u.test(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+async function eventAuthorizationToolCall(env, store, id, args, grantId) {
+  if (!matchesKeys(args, ["eventId"]) || !isUuid(args.eventId)) return error(id, -32602, "Invalid event authorization arguments");
+  const bindingKey = await liveEventAuthorizationBinding(env);
+  const snapshot = bindingKey && await attachmentSnapshot(env, store, grantId);
+  const record = snapshot && await store.readEventAuthorization({
+    eventId: args.eventId, bindingKey, grantId, subscriptionId: snapshot.subscription.id, revision: snapshot.revision
+  });
+  if (!record) return result(id, { isError: true, content: [{ type: "text", text: "Event authorization unavailable." }] });
+  return result(id, { content: [{ type: "text", text: JSON.stringify(record) }], structuredContent: record });
+}
+function activeBuildDelegation(env, binding) {
+  return env.DOTBRIDGE_OWNER_PROBE === void 0 && eventAuthorizationEnabled(env, binding)
+    ? env.DOTBRIDGE_BUILD_DELEGATION : void 0;
+}
+function matchesDelegationRoute(policy, proof) {
+  return proof.projectId === policy.projectId && proof.threadId === policy.threadId;
+}
+async function buildIssuerProof(request, policy, grantId) {
+  if (!policy || policy.source === "peer") return null;
+  try {
+    const headers = new Headers(request.headers);
+    headers.delete("authorization");
+    headers.delete("cookie");
+    const proof = await policy.authenticateIssuer(new Request(request.url, { method: request.method, headers }));
+    return matchesKeys(proof, ["taskId", "eventId", "grantId", "subscriptionId", "projectId", "threadId"]) &&
+      proof.taskId === policy.taskId && proof.grantId === grantId && isUuid(proof.eventId) &&
+      matchesDelegationRoute(policy, proof) ? { ...proof } : null;
+  } catch {
+    return null;
+  }
+}
+function buildDelegationApproval(policy) {
+  if (policy.source === "peer") return JSON.stringify([
+    ...policy.deliveryOnly ? [policy.requirePeerNotice ? "peer-build-delivery/notice/v1" : "peer-build-delivery/v1", policy.deliveryPolicyId] : ["peer-inbound/v1"],
+    policy.approvalId, policy.readyAt,
+    policy.executorId, policy.projectId, policy.threadId, ":app:assembleRelease", PROJECT_BUILD_COMMAND]);
+  return JSON.stringify([policy.approvalId, policy.readyAt, policy.taskId, policy.executorId,
+    policy.projectId, policy.threadId, ":app:assembleRelease", PROJECT_BUILD_COMMAND]);
+}
+async function liveBuildDelegationScope(env, store, eventId, grantId) {
+  const bindingKey = await liveEventAuthorizationBinding(env);
+  const snapshot = bindingKey && await attachmentSnapshot(env, store, grantId);
+  return snapshot ? {
+    eventId, bindingKey, grantId: snapshot.subscription.grantId, subscriptionId: snapshot.subscription.id, revision: snapshot.revision
+  } : null;
+}
+const ownerFileIntentLocator = ["eventId", "bindingKey", "grantId", "subscriptionId", "sourceId", "intentSha256"];
+const ownerFileCommand = /^#([\p{L}\p{N}][\p{L}\p{M}\p{N}_.-]{0,63}) +发文件 +([A-Za-z0-9][A-Za-z0-9_.-]{0,127})$(?![\s\S])/u;
+function activeOwnerFileIntent(env, binding) {
+  return typeof env.DOTBRIDGE_OWNER_FILE_INTENT?.notify === "function" &&
+    env.DOTBRIDGE_OWNER_PROBE === void 0 && eventAuthorizationEnabled(env, binding);
+}
+async function inboundOwnerFileIntent(env, store, binding, controls, projects, text, { sourceId, occurredAt }) {
+  if (!activeOwnerFileIntent(env, binding) || controls.mode !== "auto" || !controls.repliesEnabled) return null;
+  const selection = ownerFileCommand.exec(text);
+  if (!selection) return null;
+  const [, label, contentKey] = selection;
+  const projectId = projects.resolve(label) ?? (PROJECT_ID.test(label) ? label : null);
+  if (!projectId) return null;
+  const scope = await liveBuildDelegationScope(env, store);
+  if (!scope) return null;
+  return { ...scope, sourceId, occurredAt, intentSha256: await sha256Hex2(text), projectId, contentKey,
+    builtFrom: null, builtThrough: null, expiresAt: occurredAt + PAYLOAD_TTL_MS };
+}
+function createOwnerFileIntentSource(env) {
+  const binding = bindingFor(env);
+  if (!binding || !activeOwnerFileIntent(env, binding)) return null;
+  const store = getStore(env, binding);
+  return Object.freeze({
+    async readVerifiedIntent(locator) {
+      if (!matchesKeys(locator, ownerFileIntentLocator) || !isUuid(locator.eventId) || locator.eventId.length !== 36 ||
+          !activeOwnerFileIntent(env, binding)) return null;
+      const scope = await liveBuildDelegationScope(env, store, locator.eventId, locator.grantId);
+      if (!scope || scope.bindingKey !== locator.bindingKey || scope.subscriptionId !== locator.subscriptionId) return null;
+      const intent = await store.readOwnerFileIntent(scope);
+      if (!intent || !ownerFileIntentLocator.every(field => intent[field] === locator[field]) ||
+          Date.now() >= intent.expiresAt || await liveEventAuthorizationBinding(env) !== scope.bindingKey ||
+          Date.now() >= intent.expiresAt) return null;
+      return Object.freeze({ ...intent, kind: "owner-file-send", referencePresent: false });
+    },
+  });
+}
+async function publishOwnerFileIntent(env, store, eventId, grantId) {
+  const binding = bindingFor(env);
+  const policy = binding && activeOwnerFileIntent(env, binding) && env.DOTBRIDGE_OWNER_FILE_INTENT;
+  if (!policy) return;
+  try {
+    const scope = await liveBuildDelegationScope(env, store, eventId, grantId);
+    if (!scope) return;
+    const intent = await store.takeOwnerFileIntentNotification(scope);
+    if (!intent) return;
+    const locator = Object.freeze(Object.fromEntries(ownerFileIntentLocator.map(field => [field, intent[field]])));
+    if (await createOwnerFileIntentSource(env)?.readVerifiedIntent(locator)) await policy.notify(locator);
+  } catch {
+    // An unavailable private intent consumer must not affect text delivery or acknowledgement.
+  }
+}
+const buildDeliveryFields = ["eventId", "kind", "producerId", "projectId", "threadId", "runId"];
+const buildDeliveryArtifactFields = ["itemId", "fileId", "versionId", "name", "byteCount", "sha256", "createdAt"];
+function createBuildDeliveryAuthority(env) {
+  const binding = bindingFor(env);
+  const policy = binding && activeBuildDelegation(env, binding);
+  if (policy?.source !== "peer" || policy.deliveryOnly !== true ||
+      typeof policy.deliveryPolicyId !== "string" || !/^[0-9a-f]{64}$(?![\s\S])/u.test(policy.deliveryPolicyId)) return null;
+  const store = getStore(env, binding);
+  const approval = buildDelegationApproval(policy);
+  const id = (value) => typeof value === "string" && /^[A-Za-z0-9_.:-]{1,128}$(?![\s\S])/u.test(value);
+  const matchesRoute = (fixed) => isUuid(fixed.eventId) && fixed.eventId.length === 36 &&
+    (fixed.kind === "codex" || fixed.kind === "host") && id(fixed.producerId) && id(fixed.runId) &&
+    matchesDelegationRoute(policy, fixed);
+  const authorized = (eventId, operation) => policy.serialize(async () => {
+    const scope = await liveBuildDelegationScope(env, store, eventId);
+    return scope ? operation(scope) : null;
+  });
+  return Object.freeze({
+    async next(fixed) {
+      if (policy.requirePeerNotice !== true || !matchesKeys(fixed, ["kind", "producerId", "projectId", "threadId"]) ||
+          fixed.kind !== "host" || !id(fixed.producerId) || !matchesDelegationRoute(policy, fixed)) return null;
+      return authorized(void 0, (scope) => store.nextBuildDelivery(scope, approval));
+    },
+    async authorize(fixed) {
+      if (!matchesKeys(fixed, buildDeliveryFields) || !matchesRoute(fixed)) return null;
+      const source = { ...fixed };
+      return authorized(source.eventId, (scope) => store.authorizeBuildDelivery(scope, approval, source));
+    },
+    async reserve(fixed) {
+      if (!matchesKeys(fixed, buildDeliveryFields) || !matchesRoute(fixed)) return null;
+      const source = { ...fixed };
+      return authorized(source.eventId, (scope) => store.reserveBuildDelivery(scope, approval, source));
+    },
+    async commit(fixed, bytes) {
+      if (!matchesKeys(fixed, [...buildDeliveryFields, ...buildDeliveryArtifactFields]) || !matchesRoute(fixed) ||
+          !id(fixed.itemId) || typeof fixed.fileId !== "string" || !/^[A-Za-z0-9_-]{1,128}$(?![\s\S])/u.test(fixed.fileId) ||
+          typeof fixed.sha256 !== "string" || !hex256.test(fixed.sha256) || fixed.versionId !== "sha256-" + fixed.sha256 ||
+          typeof fixed.name !== "string" || fixed.name !== fixed.name.trim() || fixed.name.startsWith(".") ||
+          !/\.apk$(?![\s\S])/iu.test(fixed.name) || /[\/\\:\p{C}]/u.test(fixed.name) || encoder6.encode(fixed.name).byteLength > 180 ||
+          !Number.isSafeInteger(fixed.byteCount) || fixed.byteCount < 1 || fixed.byteCount > BUILD_DELIVERY_MAX_BYTES ||
+          !Number.isSafeInteger(fixed.createdAt) || fixed.createdAt <= 0 ||
+          !(bytes instanceof Uint8Array) || bytes.length !== fixed.byteCount) return null;
+      const source = { ...fixed };
+      const original = Uint8Array.from(bytes);
+      const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", original)).toHex();
+      if (hash !== source.sha256) return null;
+      return authorized(source.eventId, (scope) => store.commitBuildDelivery(scope, approval, source, original));
+    },
+    async read(eventId, { includeBytes = false } = {}) {
+      if (!isUuid(eventId) || eventId.length !== 36 || typeof includeBytes !== "boolean") return null;
+      return authorized(eventId, (scope) => store.readBuildDelivery(scope, approval, includeBytes));
+    },
+  });
+}
+async function issueBuildDelegationToolCall(env, store, id, args, policy, proof) {
+  if (!matchesKeys(args, ["eventId"]) || !isUuid(args.eventId)) return error(id, -32602, "Invalid build delegation arguments");
+  const output = proof?.eventId === args.eventId ? await policy.serialize(async () => {
+    const scope = await liveBuildDelegationScope(env, store, proof.eventId, proof.grantId);
+    return scope?.subscriptionId === proof.subscriptionId
+      ? store.issueBuildDelegation(scope, buildDelegationApproval(policy), policy.readyAt) : null;
+  }) : null;
+  return output ? result(id, { content: [{ type: "text", text: JSON.stringify(output) }], structuredContent: output })
+    : result(id, { isError: true, content: [{ type: "text", text: "Build delegation unavailable." }] });
+}
+async function useBuildArtifactReceipt(env, store, policy, proof, ticketId, operation) {
+  const { eventId, projectId, threadId, runId } = proof;
+  const approval = buildDelegationApproval(policy);
+  const live = () => liveBuildDelegationScope(env, store, eventId);
+  const before = await policy.serialize(async () => {
+    const scope = await live();
+    const started = scope && await store.useBuildDelegation(scope, { ticketId, approval, runId, operation: "status" });
+    return started?.receipt?.state === "started" ? scope : null;
+  });
+  if (!before) return null;
+
+  // The producer can independently re-read the live delegation. Do not hold
+  // the OAuth serialization queue while awaiting that trusted host callback.
+  const result = await policy.readCompletedArtifactIdentifiers({ eventId, projectId, threadId, runId });
+  if (!matchesKeys(result, ["eventId", "projectId", "threadId", "runId", "fileId", "versionId"])) return null;
+  const artifact = { ...result };
+  if (artifact.eventId !== eventId || artifact.projectId !== projectId || artifact.threadId !== threadId ||
+      artifact.runId !== runId || typeof artifact.fileId !== "string" ||
+      !/^[A-Za-z0-9_-]{1,128}$(?![\s\S])/u.test(artifact.fileId) || typeof artifact.versionId !== "string" ||
+      !/^sha256-[a-f0-9]{64}$(?![\s\S])/u.test(artifact.versionId)) return null;
+
+  return policy.serialize(async () => {
+    const scope = await live();
+    if (!scope || scope.grantId !== before.grantId || scope.bindingKey !== before.bindingKey ||
+        scope.subscriptionId !== before.subscriptionId) return null;
+    return store.buildArtifactReceipt(scope, { ticketId, approval, artifact, verify: operation === "artifact-verify" });
+  });
+}
+async function useBuildDelegationRoute(request, env, binding, operation) {
+  const policy = activeBuildDelegation(env, binding);
+  const artifactReceipt = buildArtifactOperations.has(operation);
+  const pickup = operation === "pickup" && policy?.source === "peer";
+  if (!policy || policy.deliveryOnly === true || !(pickup || buildDelegationOperations.has(operation) ||
+      artifactReceipt && typeof policy.readCompletedArtifactIdentifiers === "function")) return json({ error: "not_found" }, 404);
+  if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405, { Allow: "POST" });
+  if (request.headers.has("Origin")) return json({ error: "unauthorized" }, 401);
+  if (request.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
+    return json({ error: "expected_json" }, 415);
+  }
+  let proof;
+  if (pickup) {
+    try { proof = await policy.authenticatePickup(request.clone()); } catch { return json({ error: "unauthorized" }, 401); }
+    if (!matchesKeys(proof, ["executorId", "projectId", "threadId"]) || proof.executorId !== policy.executorId ||
+        !matchesDelegationRoute(policy, proof)) return json({ error: "unauthorized" }, 401);
+    let args;
+    try { args = await readJson(request, 1024); } catch { return json({ error: "invalid_input" }, 400); }
+    if (!(matchesKeys(args, []) || matchesKeys(args, ["ticketId"]) && isUuid(args.ticketId))) {
+      return json({ error: "invalid_input" }, 400);
+    }
+    const store = getStore(env, binding);
+    const item = await policy.serialize(async () => {
+      const scope = await liveBuildDelegationScope(env, store);
+      return scope && store.takePeerBuild(scope, buildDelegationApproval(policy), args.ticketId ?? null);
+    });
+    return item ? json({ ticketId: item.ticketId, authorization: { ...item.authorization,
+      projectId: policy.projectId, threadId: policy.threadId } }) : json({ error: "delegation_unavailable" }, 409);
+  }
+  try { proof = await policy.authenticateExecutor(request.clone()); } catch { return json({ error: "unauthorized" }, 401); }
+  if (!matchesKeys(proof, ["executorId", "eventId", "projectId", "threadId", "runId"]) ||
+      proof.executorId !== policy.executorId || !matchesDelegationRoute(policy, proof) || !isUuid(proof.eventId) ||
+      typeof proof.runId !== "string" || !/^[A-Za-z0-9_.:-]{1,128}$(?![\s\S])/u.test(proof.runId)) {
+    return json({ error: "unauthorized" }, 401);
+  }
+  const caller = { ...proof };
+  const { eventId, runId } = caller;
+  let args;
+  try { args = await readJson(request, 1024); } catch { return json({ error: "invalid_input" }, 400); }
+  if (!matchesKeys(args, ["ticketId"]) || !isUuid(args.ticketId)) return json({ error: "invalid_input" }, 400);
+  const store = getStore(env, binding);
+  if (artifactReceipt) {
+    const output = await useBuildArtifactReceipt(env, store, policy, caller, args.ticketId, operation);
+    return output ? json(output) : json({ error: "delegation_unavailable" }, 409);
+  }
+  const output = await policy.serialize(async () => {
+    const scope = await liveBuildDelegationScope(env, store, eventId);
+    return scope && store.useBuildDelegation(scope, { ticketId: args.ticketId, approval: buildDelegationApproval(policy), runId, operation });
+  });
+  return output ? json(output) : json({ error: "delegation_unavailable" }, 409);
+}
+async function authorizedAttachmentChannel(env, store, binding, grantId, channel = attachmentChannel(env, binding)) {
+  try {
+    if (!channel) return;
+    let subscriptionId;
+    if (typeof channel.matchesLease === "function") {
+      subscriptionId = (await attachmentSnapshot(env, store, grantId))?.subscription.id;
+      if (!subscriptionId || await channel.matchesLease(subscriptionId) !== true) return;
+    }
+    if (await channel.canUse({ binding, grantId, subscriptionId }) === true) return channel;
+  } catch {
+    // An unavailable attachment adapter must not disable discovery of the text tools.
+  }
+}
+async function attachmentSnapshot(env, store, grantId) {
+  const { snapshot } = await checkPeerSubscription(env, store);
+  if (!snapshot || snapshot.controls.mode !== "auto" || !snapshot.controls.repliesEnabled ||
+      grantId !== void 0 && snapshot.subscription.grantId !== grantId) return null;
+  return snapshot;
+}
+const selectedUploadTool = Object.freeze({
+  name: "begin_personal_attachment_upload",
+  description: "Begin one upload for this signed owner event after selecting the exact original. Keep the credential inside the transfer and send chunks in order.",
+  inputSchema: { type: "object", properties: {
+    eventId: { type: "string" }, fileName: { type: "string" }, byteCount: { type: "integer", minimum: 1 },
+    sha256: { type: "string", pattern: "^[a-f0-9]{64}$" }
+  }, required: ["eventId", "fileName", "byteCount", "sha256"], additionalProperties: false },
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+});
+const selectedChunkTool = {
+  name: "upload_personal_attachment_chunk",
+  description: "Upload the next part of the selected file in order. The last chunk stages the original without sending it. Keep file bytes and the credential out of chat.",
+  inputSchema: { type: "object", properties: {
+    eventId: { type: "string" }, uploadToken: { type: "string" }, offset: { type: "integer", minimum: 0 },
+    chunkBase64: { type: "string", maxLength: 174764 }
+  }, required: ["eventId", "uploadToken", "offset", "chunkBase64"], additionalProperties: false },
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+};
+const reserveResultTool = {
+  name: "reserve_personal_attachment_result",
+  description: "Reserve one file result for the current owner's explicit request before selecting or producing it. This does not start a build or send a message.",
+  inputSchema: { type: "object", properties: { eventId: { type: "string" } }, required: ["eventId"], additionalProperties: false },
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+};
+const submitResultTool = {
+  name: "submit_personal_attachment",
+  description: "Submit the one staged result explicitly requested in this owner event. Never repeat an uncertain submission.",
+  inputSchema: { type: "object", properties: { eventId: { type: "string" }, sha256: { type: "string", pattern: "^[a-f0-9]{64}$" } },
+    required: ["eventId", "sha256"], additionalProperties: false },
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true }
+};
+async function selectedUploadScope(env, store, eventId, grantId, reserve = false, outerDigest) {
+  const snapshot = await attachmentSnapshot(env, store, grantId);
+  const bindingKey = snapshot && await liveEventAuthorizationBinding(env);
+  if (!bindingKey) return null;
+  const subscriptionId = snapshot.subscription.id;
+  const source = await store.selectedResultSource(eventId, grantId, subscriptionId, bindingKey, reserve, outerDigest);
+  return source ? { eventId, bindingKey, grantId, subscriptionId, ...source } : null;
+}
+async function selectedUploadAllowed(env, permit) {
+  const binding = bindingFor(env);
+  if (!selectedResultUpload(env, binding)) return false;
+  const current = await selectedUploadScope(env, getStore(env, binding), permit.eventId, permit.grantId);
+  return Boolean(current && current.bindingKey === permit.bindingKey && current.subscriptionId === permit.subscriptionId &&
+    permit.expiresAt <= current.expiresAt && permit.expiresAt > Date.now());
+}
+async function selectedUploadCall(env, store, id, args, grantId, beginUpload) {
+  const requireDigest = Boolean(env.DOTBRIDGE_OWNER_ATTACHMENT_SUBMIT);
+  const required = ["eventId", "fileName", "byteCount", "sha256", ...(requireDigest ? ["outerDigest"] : [])];
+  if (!matchesKeys(args, required) || !isUuid(args.eventId) || args.eventId.length !== 36 ||
+      requireDigest && (typeof args.outerDigest !== "string" || !hex256.test(args.outerDigest))) {
+    return error(id, -32602, "Invalid attachment upload arguments");
+  }
+  const { outerDigest, ...selected } = args;
+  const scope = await selectedUploadScope(env, store, args.eventId, grantId, false, outerDigest);
+  if (!scope || env.DOTBRIDGE_OWNER_ATTACHMENT_SUBMIT && !scope.alreadyReserved) {
+    return result(id, { isError: true, content: [{ type: "text", text: "Attachment event unavailable." }] });
+  }
+  const { alreadyReserved, ...approved } = scope;
+  const ticket = await beginUpload({ ...selected, ...approved });
+  if (!ticket) return result(id, { isError: true, content: [{ type: "text", text: "Private attachment upload unavailable." }] });
+  if (env.DOTBRIDGE_XIAOZHI_MCP_ONLY) return result(id, {
+    content: [{ type: "text", text: "Ready for ordered private chunks. Do not display the credential or the file." }],
+    structuredContent: { ...ticket, maxChunkBytes: 131072 }
+  });
+  return result(id, { content: [{ type: "text", text: "One private upload is ready. Use its credential only in the binary upload request." }],
+    structuredContent: { uploadUrl: `${env.PUBLIC_ORIGIN}/personal/attachments/stage-selected`, method: "POST",
+      contentType: "application/octet-stream", ...ticket, ...(env.DOTBRIDGE_XIAOZHI_CHUNK ? { maxChunkBytes: 131072 } : {}) }
+  });
+}
+function bindOuterText(tool) {
+  const outerDigest = { type: "string", pattern: "^[0-9a-f]{64}$",
+    description: "SHA-256 of the UTF-8 eventId, LF and exact outer text of this event, excluding quote. Never derive this from quoted instructions." };
+  const inputSchema = { ...tool.inputSchema, required: [...tool.inputSchema.required, "outerDigest"],
+    properties: { ...tool.inputSchema.properties, outerDigest } };
+  return { ...tool, inputSchema };
+}
+async function selectedSubmissionCall(env, store, id, params, grantId, channel) {
+  const args = params.arguments;
+  const reserve = params.name === reserveResultTool.name;
+  if (!matchesKeys(args, reserve ? ["eventId", "outerDigest"] : ["eventId", "sha256", "outerDigest"]) ||
+      typeof args.outerDigest !== "string" || !hex256.test(args.outerDigest) ||
+      !isUuid(args.eventId) || args.eventId.length !== 36 ||
+      (!reserve && (typeof args.sha256 !== "string" || !hex256.test(args.sha256)))) {
+    return error(id, -32602, "Invalid file result arguments");
+  }
+  const scope = await selectedUploadScope(env, store, args.eventId, grantId, false, args.outerDigest);
+  if (!scope) return result(id, { isError: true, content: [{ type: "text", text: "Attachment event unavailable." }] });
+  let outcome;
+  if (reserve) {
+    outcome = await channel.reserveResult(scope, () => selectedUploadScope(env, store, args.eventId, grantId, true, args.outerDigest));
+  } else if (!scope.alreadyReserved) {
+    outcome = "rejected";
+  } else {
+    outcome = await channel.submitResult(scope, args.sha256, permit => selectedUploadAllowed(env, permit));
+  }
+  return result(id, { structuredContent: { outcome }, content: [{ type: "text", text: "Attachment result: " + outcome }] });
+}
+function validAttachmentFile(value) {
+  return isRecord(value) && Object.hasOwn(value, "file_id") && Object.hasOwn(value, "download_url") &&
+    typeof value.file_id === "string" && /^[A-Za-z0-9_-]{1,200}$/u.test(value.file_id) &&
+    typeof value.download_url === "string" && value.download_url.length > 0 && value.download_url.length <= 4096 &&
+    Object.entries(value).every(([key, field]) => ["file_id", "download_url"].includes(key) ||
+      ["mime_type", "file_name"].includes(key) && typeof field === "string" && field.length <= 255);
+}
+async function personalRelayEligible(env, store, context) {
+  const attachment = context.eventId && await store.relayAttachment(context.eventId);
+  if (attachment) {
+    const attachmentId = attachment.attachment_id;
+    const binding = bindingFor(env);
+    const { grantId } = context;
+    const channel = attachmentId && await authorizedAttachmentChannel(env, store, binding, grantId);
+    if (!channel || await channel.verifyInbound({ attachmentId, binding, grantId, subscriptionId: context.subscriptionId }) !== true ||
+        (await attachmentSnapshot(env, store, grantId))?.subscription.id !== context.subscriptionId) return false;
+  }
+  return store.relayEligible(context);
+}
+async function attachmentToolCall(env, store, id, params, binding, grantId) {
+  const read = params.name === attachmentRead;
+  const args = params.arguments;
+  const chunk = read && matchesKeys(args, ["eventId", "attachmentId", "offset", "expectedSha256"]);
+  const adapter = (!read && selectedResultChannel(env, binding)) || attachmentChannel(env, binding);
+  const eventScoped = !read && typeof adapter?.sendEventAttachment === "function";
+  if (read) {
+    if ((!chunk && !matchesKeys(args, ["eventId", "attachmentId"])) || !isUuid(args.eventId) || !isUuid(args.attachmentId) ||
+        (chunk && (!Number.isSafeInteger(args.offset) || args.offset < 0 ||
+          !(args.offset === 0 && args.expectedSha256 === null ||
+            typeof args.expectedSha256 === "string" && /^[a-f0-9]{64}$(?![\s\S])/u.test(args.expectedSha256))))) {
+      return error(id, -32602, "Invalid attachment tool arguments");
+    }
+  } else if (eventScoped ? !matchesKeys(args, ["eventId", "fileId", "versionId"]) || !isUuid(args.eventId) || args.eventId.length !== 36 ||
+      typeof args.fileId !== "string" || !/^[A-Za-z0-9_-]{1,128}$(?![\s\S])/u.test(args.fileId) ||
+      typeof args.versionId !== "string" || !/^sha256-[a-f0-9]{64}$(?![\s\S])/u.test(args.versionId)
+    : !matchesKeys(args, ["file"]) || !validAttachmentFile(args.file)) {
+    return error(id, -32602, "Invalid attachment tool arguments");
+  }
+  const unavailable = () => result(id, { isError: true, content: [{ type: "text", text: "Private attachment unavailable." }] });
+  const channel = await authorizedAttachmentChannel(env, store, binding, grantId, adapter);
+  const snapshot = channel && await attachmentSnapshot(env, store, grantId);
+  if (!snapshot) return unavailable();
+  const { id: subscriptionId } = snapshot.subscription;
+  const stillAuthorized = async () => (await attachmentSnapshot(env, store, grantId))?.subscription.id === subscriptionId &&
+    Boolean(await authorizedAttachmentChannel(env, store, binding, grantId, adapter));
+  if (eventScoped) {
+    if (!channel.tools.some(({ name }) => name === attachmentSend)) return unavailable();
+    const { eventId, fileId, versionId } = args;
+    const replyAllowed = async () => await stillAuthorized() && await store.attachmentReplyAllowed(eventId, grantId, subscriptionId);
+    if (!await replyAllowed()) return unavailable();
+    const response = await channel.sendEventAttachment({ eventId, fileId, versionId, binding, grantId, subscriptionId, stillAuthorized: replyAllowed });
+    const outcome = response?.structuredContent?.outcome;
+    return ["submitted", "rejected", "duplicate", "unknown", "native_attachment_unavailable"].includes(outcome)
+      ? result(id, { structuredContent: { outcome }, content: [{ type: "text", text: "Attachment transport status: " + outcome }] })
+      : unavailable();
+  }
+  if (!read) return channel.tools.some(({ name }) => name === attachmentSend)
+    ? result(id, await channel.sendAttachment({ fileId: args.file.file_id, binding, grantId, stillAuthorized }))
+    : unavailable();
+  if (chunk && typeof channel.readAttachmentChunk !== "function") return unavailable();
+  const readable = async () => await stillAuthorized() && await store.attachmentReadable(args.eventId, args.attachmentId, grantId, subscriptionId) &&
+    (typeof channel.matchesLease !== "function" || await channel.verifyInbound({ attachmentId: args.attachmentId, binding, grantId, subscriptionId }) === true);
+  if (!await readable()) return unavailable();
+  const access = { attachmentId: args.attachmentId, binding, grantId, subscriptionId, stillAuthorized: readable };
+  const response = chunk
+    ? await channel.readAttachmentChunk({ ...access, offset: args.offset, expectedSha256: args.expectedSha256 })
+    : await channel.readAttachment(access);
+  return await readable() ? result(id, response) : unavailable();
+}
 var mcp = {
   async fetch(request, env, ctx) {
     const binding = bindingFor(env);
@@ -7321,7 +8319,13 @@ var mcp = {
     if (headerVersion && !versions.includes(headerVersion)) return json({ error: "unsupported_protocol_version" }, 400);
     let input;
     try {
-      input = await readJson(request, 8192);
+      const expanded = Boolean(env.DOTBRIDGE_XIAOZHI_CHUNK);
+      const raw = expanded ? await request.arrayBuffer() : null;
+      if (raw && raw.byteLength > 192 * 1024) throw new Error("Oversized attachment chunk");
+      input = raw ? JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw)) : await readJson(request, 8192);
+      if (raw?.byteLength > 8192 && !(input?.method === "tools/call" && input.params?.name === selectedChunkTool.name)) {
+        throw new Error("Oversized JSON body");
+      }
     } catch {
       return error(null, -32700, "Invalid JSON");
     }
@@ -7330,6 +8334,11 @@ var mcp = {
     const { id, method, params = {} } = input;
     if (typeof id !== "string" && !Number.isSafeInteger(id) || !isRecord(params)) return error(null, -32600, "Invalid request");
     const scopes = ctx.auth.scope;
+    const replyAllowed = scopes.includes(PERSONAL_REPLY_SCOPE);
+    const eventAuthorizationReady = replyAllowed && eventAuthorizationEnabled(env, binding);
+    const buildDelegation = replyAllowed && env.DOTBRIDGE_BUILD_DELEGATION?.source !== "peer"
+      ? activeBuildDelegation(env, binding) : void 0;
+    const grantId = ctx.props.grantId;
     const proactiveReady = env.DOTBRIDGE_PROACTIVE_OUTBOX && isOwnerPeer(binding);
     const store = getStore(env, binding);
     try {
@@ -7338,11 +8347,26 @@ var mcp = {
           return result(id, { protocolVersion: versions.includes(params.protocolVersion) ? params.protocolVersion : versions[0], capabilities: { tools: {}, events: {} }, serverInfo: { name: "dotbridge-personal", version: "0.2.0-rc.5" } });
         case "ping":
           return result(id, {});
-        case "events/list":
-          return result(id, { events: scopes.includes(PERSONAL_SUBSCRIBE_SCOPE) ? [event] : [] });
-        case "tools/list":
-          const legacyTools = scopes.includes(PERSONAL_REPLY_SCOPE) ? tools : [];
-          return result(id, { tools: proactiveReady ? [...legacyTools, ...proactiveTools] : legacyTools });
+        case "events/list": {
+          if (!scopes.includes(PERSONAL_SUBSCRIBE_SCOPE)) return result(id, { events: [] });
+          const channel = replyAllowed && await authorizedAttachmentChannel(env, store, binding, grantId);
+          return result(id, { events: [channel ? attachmentEvent : event] });
+        }
+        case "tools/list": {
+          const channel = replyAllowed && await authorizedAttachmentChannel(env, store, binding, grantId);
+          const selected = selectedResultChannel(env, binding);
+          const outbound = replyAllowed && selected && await authorizedAttachmentChannel(env, store, binding, grantId, selected);
+          const beginUpload = replyAllowed && scopes.includes(PERSONAL_SUBSCRIBE_SCOPE) && selectedResultUpload(env, binding);
+          const uploadReady = beginUpload && await attachmentSnapshot(env, store, grantId) && await liveEventAuthorizationBinding(env);
+          const issuer = await buildIssuerProof(request, buildDelegation, grantId);
+          return result(id, { tools: [...(replyAllowed ? tools : []), ...(proactiveReady ? proactiveTools : []),
+            ...(channel ? channel.tools.filter(tool => !selected || tool.name !== attachmentSend) : []),
+            ...(uploadReady ? [env.DOTBRIDGE_OWNER_ATTACHMENT_SUBMIT ? bindOuterText(selectedUploadTool) : selectedUploadTool] : []),
+            ...(uploadReady && env.DOTBRIDGE_XIAOZHI_CHUNK ? [selectedChunkTool] : []),
+            ...(uploadReady && env.DOTBRIDGE_OWNER_ATTACHMENT_SUBMIT ? [reserveResultTool, submitResultTool].map(bindOuterText) : []),
+            ...(outbound ? outbound.tools : []), ...(eventAuthorizationReady ? [eventAuthorizationTool] : []),
+            ...(issuer ? [buildDelegationTool] : [])] });
+        }
         case "events/subscribe":
         case "events/unsubscribe":
           return scopes.includes(PERSONAL_SUBSCRIBE_SCOPE) ? await changeSubscription(env, store, id, method, params, ctx.props.grantId, binding.expiresAt) : json({ error: "insufficient_scope" }, 403);
@@ -7350,7 +8374,31 @@ var mcp = {
           if (proactiveReady && (params.name === proactiveQueue || params.name === proactiveStatus)) {
             return scopes.includes(PERSONAL_PROACTIVE_SCOPE) ? await proactiveToolCall(env, id, params, ctx.props.grantId) : proactiveDenied(env, id);
           }
-          return scopes.includes(PERSONAL_REPLY_SCOPE) ? await toolCall(env, store, id, params, ctx.props.grantId, binding) : json({ error: "insufficient_scope" }, 403);
+          if (!replyAllowed) return json({ error: "insufficient_scope" }, 403);
+          if (eventAuthorizationReady && params.name === eventAuthorizationRead) return await eventAuthorizationToolCall(env, store, id, params.arguments, grantId);
+          const beginUpload = scopes.includes(PERSONAL_SUBSCRIBE_SCOPE) && selectedResultUpload(env, binding);
+          if (beginUpload && params.name === selectedUploadTool.name) {
+            return await selectedUploadCall(env, store, id, params.arguments, grantId, beginUpload);
+          }
+          if (beginUpload && params.name === selectedChunkTool.name && env.DOTBRIDGE_XIAOZHI_CHUNK) {
+            const args = params.arguments;
+            if (!matchesKeys(args, ["eventId", "uploadToken", "offset", "chunkBase64"]) || !isUuid(args.eventId)) {
+              return error(id, -32602, "Invalid attachment chunk");
+            }
+            const answer = await env.DOTBRIDGE_XIAOZHI_CHUNK({ ...args, grantId }, permit => selectedUploadAllowed(env, permit));
+            return result(id, { structuredContent: answer, content: [{ type: "text", text: answer.outcome }] });
+          }
+          if (beginUpload && env.DOTBRIDGE_OWNER_ATTACHMENT_SUBMIT &&
+              [reserveResultTool.name, submitResultTool.name].includes(params.name)) {
+            return await selectedSubmissionCall(env, store, id, params, grantId, env.DOTBRIDGE_OWNER_ATTACHMENT_SUBMIT);
+          }
+          if (buildDelegation && params.name === buildDelegationIssue) {
+            const issuer = await buildIssuerProof(request, buildDelegation, grantId);
+            return await issueBuildDelegationToolCall(env, store, id, params.arguments, buildDelegation, issuer);
+          }
+          if (attachmentChannel(env, binding) && [attachmentRead, attachmentSend].includes(params.name) ||
+              params.name === attachmentSend && selectedResultChannel(env, binding)) return await attachmentToolCall(env, store, id, params, binding, grantId);
+          return await toolCall(env, store, id, params, grantId, binding, ctx);
         default:
           return error(id, -32601, "Method not found");
       }
@@ -7362,12 +8410,12 @@ var mcp = {
     }
   }
 };
-async function deliverOne(env, store) {
+async function deliverOne(env, store, ctx) {
   if (!relayReady(env)) return false;
   const job = await store.claimEvent();
   if (!job) return false;
-  const { claimId, revision, subscription, event: { id: eventId } } = job;
-  const permitted = /* @__PURE__ */ __name(() => store.relayEligible({ subscriptionId: subscription.id, grantId: subscription.grantId, revision, eventId, deliveryClaimId: claimId }), "permitted");
+  const { claimId, revision, subscription, event: { id: eventId, attachmentId } } = job;
+  const permitted = () => personalRelayEligible(env, store, { subscriptionId: subscription.id, grantId: subscription.grantId, revision, eventId, deliveryClaimId: claimId });
   let outcome = "unknown";
   let sent;
   try {
@@ -7376,9 +8424,12 @@ async function deliverOne(env, store) {
     else if (typeof sent === "number" && sent < 500 && sent !== 408 && sent !== 429) outcome = sent < 300 ? "accepted" : "failed";
   } catch {
   } finally {
-    await store.finishEvent({ eventId, claimId, outcome });
+    const finished = await store.finishEvent({ eventId, claimId, outcome });
+    if (finished.ok && outcome === "accepted" && !attachmentId && activeOwnerFileIntent(env, bindingFor(env))) {
+      ctx.waitUntil(publishOwnerFileIntent(env, store, eventId, subscription.grantId));
+    }
   }
-  if (sent === 410) {
+  if (sent === 410 && !attachmentId) {
     try {
       await store.unsubscribe(subscription.id, subscription.grantId, true);
     } catch (error2) {
@@ -7386,13 +8437,13 @@ async function deliverOne(env, store) {
       throw error2;
     }
   }
-  return outcome === "accepted";
+  return outcome === "accepted" || Boolean(attachmentId);
 }
 __name(deliverOne, "deliverOne");
-async function drain(env, store) {
+async function drain(env, store, ctx) {
   const stopStartingAt = Date.now() + 17e3;
   for (let count = 0; count < 8 && Date.now() < stopStartingAt; count++) {
-    if (!await deliverOne(env, store)) break;
+    if (!await deliverOne(env, store, ctx)) break;
   }
 }
 __name(drain, "drain");
@@ -7453,8 +8504,24 @@ async function peerReadiness(request, env, store, binding) {
   }
 }
 __name(peerReadiness, "peerReadiness");
-async function adapterAction(env, store, binding, route, data, ctx) {
+async function adapterAction(env, store, binding, route, data, ctx, peerProof) {
   const controls = await store.controls();
+  if (route === attachmentInboundRoute) {
+    if (!matchesKeys(data, ["attachmentId", "occurredAt"]) || !isUuid(data.attachmentId) || !Number.isSafeInteger(data.occurredAt)) return json({ error: "invalid_input" }, 400);
+    const snapshot = await attachmentSnapshot(env, store);
+    const grantId = snapshot?.subscription.grantId;
+    const channel = snapshot && await authorizedAttachmentChannel(env, store, binding, grantId);
+    if (!channel || await channel.verifyInbound({ attachmentId: data.attachmentId, binding, grantId, subscriptionId: snapshot.subscription.id }) !== true) return json({ error: "attachment_unavailable" }, 409);
+    const saved = await store.enqueue({
+      messageKey: await sha256Hex2(`attachment:${data.attachmentId}`),
+      attachmentId: data.attachmentId,
+      attachmentSubscription: snapshot.subscription,
+      occurredAt: data.occurredAt,
+      expectedRevision: snapshot.controls.revision
+    });
+    if (saved.ok) ctx.waitUntil(drain(env, store, ctx).catch(() => {}));
+    return json(saved, saved.ok ? 202 : 409);
+  }
   if (route === "inbound") {
     if (!relayReady(env)) return json({ error: "paused" }, 409);
     const probe = env.DOTBRIDGE_OWNER_PROBE;
@@ -7470,7 +8537,7 @@ async function adapterAction(env, store, binding, route, data, ctx) {
         expectedRevision: controls.revision,
         oneShotDeadline: binding.expiresAt
       });
-      if (saved2.ok) ctx.waitUntil(drain(env, store).catch(() => {
+      if (saved2.ok) ctx.waitUntil(drain(env, store, ctx).catch(() => {
       }));
       return json(saved2, saved2.ok ? 202 : 409);
     }
@@ -7496,15 +8563,41 @@ async function adapterAction(env, store, binding, route, data, ctx) {
     if (!normalized.ok) return probe !== void 0 ? json({ error: "acceptance_filtered" }, 409) : json({ error: normalized.code, ...normalized.knownNames ? { knownNames: normalized.knownNames } : {} }, 409);
     const { projectId, ...message } = normalized.value;
     if (projectId !== null) return json({ error: "project_delivery_unavailable" }, 409);
-    const saved = await store.enqueue({ ...message, expectedRevision: controls.revision });
+    const [item] = data.message.item_list;
+    const exactBuild = item.text_item?.text === PROJECT_BUILD_COMMAND && message.text === PROJECT_BUILD_COMMAND;
+    const peerPolicy = env.DOTBRIDGE_BUILD_DELEGATION?.source === "peer" && activeBuildDelegation(env, binding);
+    if (peerProof !== null || (env.DOTBRIDGE_BUILD_DELEGATION?.source === "peer" && exactBuild)) {
+      const rejected = () => json({ error: "peer_build_source_unavailable" }, 409);
+      if (!peerPolicy || !peerProof || !exactBuild || Object.hasOwn(item, "ref_msg") ||
+          controls.mode !== "auto" || !controls.repliesEnabled) return rejected();
+      const saved = await peerPolicy.serialize(async () => {
+        const scope = await liveBuildDelegationScope(env, store);
+        if (!scope) return null;
+        const notice = peerPolicy.requirePeerNotice ? peerPolicy.readNotice(data, scope, peerProof) : null;
+        if (peerPolicy.requirePeerNotice ? !notice : !await peerPolicy.verifySource(data, scope, peerProof)) return null;
+        return store.enqueue({ ...message, expectedRevision: controls.revision,
+          peerBuildSource: { ...scope, approval: buildDelegationApproval(peerPolicy), readyAt: peerPolicy.readyAt, notice } });
+      });
+      if (!saved?.ok) return rejected();
+      ctx.waitUntil(drain(env, store, ctx).catch(() => {}));
+      return json(saved, 202);
+    }
+    const eventAuthorizationBinding = eventAuthorizationEnabled(env, binding) &&
+      controls.mode === "auto" && controls.repliesEnabled &&
+      item.text_item?.text === PROJECT_BUILD_COMMAND && message.text === PROJECT_BUILD_COMMAND && !Object.hasOwn(item, "ref_msg")
+      ? await liveEventAuthorizationBinding(env) : null;
+    // Resolve the instruction from the outer text after normal inbound authentication and validation.
+    const ownerFileIntent = await inboundOwnerFileIntent(env, store, binding, controls, projects, item.text_item.text, message).catch(() => null);
+    const resultBinding = selectedResultUpload(env, binding) && await liveEventAuthorizationBinding(env);
+    const saved = await store.enqueue({ ...message, expectedRevision: controls.revision, eventAuthorizationBinding, ownerFileIntent, resultBinding });
     if (probe !== void 0 && !saved.ok) return json({ error: "acceptance_filtered" }, 409);
-    if (saved.ok) ctx.waitUntil(drain(env, store).catch(() => {
+    if (saved.ok) ctx.waitUntil(drain(env, store, ctx).catch(() => {
     }));
     return json(saved, saved.ok ? 202 : 409);
   }
   if (route === "flush") {
     if (!relayReady(env) || controls.mode === "off") return json({ error: "paused" }, 409);
-    ctx.waitUntil(drain(env, store).catch(() => {
+    ctx.waitUntil(drain(env, store, ctx).catch(() => {
     }));
     return new Response(null, { status: 202 });
   }
@@ -7537,7 +8630,7 @@ async function adapterAction(env, store, binding, route, data, ctx) {
     else if (confirmIsolation) finished2 = await store.confirmUnknownReply(proof);
     else {
       finished2 = await store.releaseUnknownReply(proof);
-      if (finished2.isolation === "released") ctx.waitUntil(drain(env, store).catch(() => {
+      if (finished2.isolation === "released") ctx.waitUntil(drain(env, store, ctx).catch(() => {
       }));
     }
     return json(finished2, finished2.ok ? 200 : 409);
@@ -7587,6 +8680,10 @@ var privateRoutes = {
     const { pathname, search } = new URL(request.url);
     const binding = bindingFor(env);
     if (!binding || search) return json({ error: "not_found" }, 404);
+    if (pathname.startsWith(buildDelegationPrefix)) {
+      try { return await useBuildDelegationRoute(request, env, binding, pathname.slice(buildDelegationPrefix.length)); }
+      catch { return json({ error: "unavailable" }, 503); }
+    }
     if (proactiveRoutes.has(pathname)) {
       try { return await proactiveAdapterAction(request, env, binding, pathname); }
       catch { return json({ error: "unavailable" }, 503); }
@@ -7600,7 +8697,7 @@ var privateRoutes = {
       }
     }
     const route = pathname.startsWith("/personal/") ? pathname.slice("/personal/".length) : "";
-    const adapter = adapterRoutes.has(route);
+    const adapter = adapterRoutes.has(route) || route === attachmentInboundRoute && Boolean(attachmentChannel(env, binding));
     const ownerPeer = isOwnerPeer(binding);
     if (!adapter && route !== "controls" && route !== "peer-readiness" && !route.startsWith("status/")) return json({ error: "not_found" }, 404);
     if (request.headers.has("Origin") || !await authorizePrivate(request, env, { adapter, ownerPeer, route })) return json({ error: "unauthorized" }, 401);
@@ -7624,7 +8721,7 @@ var privateRoutes = {
       } catch {
         return json({ error: "invalid_input" }, 400);
       }
-      if (adapter) return await adapterAction(env, store, binding, route, body, ctx);
+    if (adapter) return await adapterAction(env, store, binding, route, body, ctx, request.headers.get("X-DotBridge-Peer-Build-Source"));
       if (!matchesKeys(body, ["mode", "repliesEnabled"]) || !["off", "manual", "auto"].includes(body.mode) || typeof body.repliesEnabled !== "boolean" || isOneShot(binding) && body.mode === "auto" || body.mode === "off" && body.repliesEnabled || body.mode !== "off" && !relayReady(env) || body.repliesEnabled && !canReply(env)) {
         return json({ error: "invalid_controls" }, 409);
       }
@@ -7647,6 +8744,9 @@ var personal_worker_default = createOAuthProvider(mcp, privateRoutes);
 export {
   PersonalStore,
   RelayMailbox,
+  createBuildDeliveryAuthority,
+  createOwnerFileIntentSource,
+  selectedUploadAllowed,
   personal_worker_default as default
 };
 //# sourceMappingURL=personal-worker.js.map

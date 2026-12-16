@@ -5,6 +5,8 @@ import { isRecord, isUuid, matchesKeys, readJson } from '../../src/http.js';
 import { IlinkSendError } from './reply-diagnostics.js';
 import { classifySendResult, isNativeMessageId as nativeId } from './send-result.js';
 import { independentOrigin } from '../../runtime/config.mjs';
+import { peerBuildSourceHeader } from './peer-build-source.mjs';
+import { isPeerBuildProof } from '../../runtime/peer-build-notice.mjs';
 
 const weixinSendUrl = 'https://ilinkai.weixin.qq.com/ilink/bot/sendmessage';
 const routes = new Set(['/personal/inbound', '/personal/replies/claim', '/personal/replies/check', '/personal/replies/result']);
@@ -35,15 +37,23 @@ async function expectOrigin(request, url, options, code) {
   return response;
 }
 
-export function createOneShotWorkerRequest({ origin, trustedOrigin, adapterKey, request = fetch, allowReplyIsolation = false }) {
+export function createOneShotWorkerRequest({ origin, trustedOrigin, adapterKey, request = fetch,
+  allowReplyIsolation = false, allowAttachmentIntake = false, allowPeerBuildSource = false }) {
   if (!independentOrigin(origin) || origin !== trustedOrigin || typeof adapterKey !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(adapterKey)) {
     throw new Error('worker_configuration');
   }
-  return async (path, data, signal) => {
-    if (!routes.has(path) && !(allowReplyIsolation && isolationRoutes.has(path))) throw new Error('worker_unavailable');
+  return async (path, data, signal, peerBuildProof) => {
+    if (!routes.has(path) && !(allowReplyIsolation && isolationRoutes.has(path)) &&
+        !(allowAttachmentIntake && path === '/personal/attachments/inbound')) throw new Error('worker_unavailable');
     try {
+      const headers = { Authorization: 'Bearer ' + adapterKey, 'Content-Type': 'application/json' };
+      if (peerBuildProof !== undefined) {
+        if (allowPeerBuildSource !== true || path !== '/personal/inbound' ||
+            !isPeerBuildProof(peerBuildProof)) throw new Error('worker_unavailable');
+        headers[peerBuildSourceHeader] = peerBuildProof;
+      }
       return await expectOrigin(request, origin + path, {
-        headers: { Authorization: 'Bearer ' + adapterKey, 'Content-Type': 'application/json' },
+        headers,
         body: data === undefined ? undefined : JSON.stringify(data), signal: deadline(signal, 12_000),
       }, 'worker_unavailable');
     } catch { throw new Error('worker_unavailable'); }
