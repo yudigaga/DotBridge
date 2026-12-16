@@ -13,6 +13,8 @@
 
 项目名后用半角空格。项目名有歧义时，先确认 dot 应使用哪个项目。可识别的微信引用会单独交给 dot。
 
+[长任务接续](docs/task-resume.md)说明如何让 dot 在当前运行结束后继续跟踪同一执行轮，并把进度和结果发回微信。
+
 ## 自托管与 MCP
 
 [部署和接入教程](docs/setup.md)涵盖 iLink 配对前提、HTTPS、OAuth、MCP 订阅、微信收发和故障排查。
@@ -59,6 +61,10 @@ flowchart TD
   end
   task -->|普通文字或项目请求| text
   task -->|微信发来附件| attachment
+  textAck -->|明确委托的长任务| track[登记项目和原会话<br/>确认对应的执行轮]
+  track --> due[独立签名事件提醒 dot 检查到期任务]
+  due --> report[核对同一执行轮<br/>生成进度或最终结果]
+  report --> permit
 
   subgraph native[图片和文件原生回传]
     direction TB

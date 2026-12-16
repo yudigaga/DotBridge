@@ -9,13 +9,17 @@ import { peerBuildCommand } from './peer-build-source.mjs';
 
 const pairingPrefix = '点桥配对 ';
 const pairingTtlMs = 5 * 60_000;
-const originalTtlMs = 2 * 60_000;
+const inboundMaxAgeMs = 2 * 60_000;
+// Keep accepted owner replies aligned with the Worker's payload and in-flight claim windows.
+const ownerReplyWindowMs = 5 * 60_000;
+const replyClaimMs = 15_000;
 const maxClockSkewMs = 5_000;
 const maxOriginals = 256;
 // The Worker claim lasts 15 seconds. Keep time to report the outcome.
-const multipartSendBudgetMs = 14_000;
+const multipartSendBudgetMs = replyClaimMs - 1_000;
 const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 const mediaKeys = ['image_item', 'voice_item', 'file_item', 'video_item', 'tool_call_start_item', 'tool_call_result_item'];
+const deniedQuotes = new Set(['quote_unavailable', 'quote_project_conflict', 'manual_trigger_required', 'payload_too_large']);
 
 const deny = (code) => ({ ok: false, code });
 const validOpaque = (value, max = 256) =>
@@ -39,7 +43,7 @@ function validateDirect(event, now) {
       (raw.group_id !== undefined && raw.group_id !== '') || raw.message_type !== 1 ||
       (raw.message_state !== undefined && raw.message_state !== 2) || raw.delete_time_ms ||
       !validMessageId(raw.message_id) || !Number.isSafeInteger(raw.create_time_ms) ||
-      raw.create_time_ms <= now - originalTtlMs || raw.create_time_ms > now + maxClockSkewMs ||
+      raw.create_time_ms <= now - inboundMaxAgeMs || raw.create_time_ms > now + maxClockSkewMs ||
       !Array.isArray(raw.item_list) || raw.item_list.length !== 1) return null;
   const [item] = raw.item_list;
   const text = item?.text_item?.text;
@@ -47,7 +51,7 @@ function validateDirect(event, now) {
       typeof text !== 'string' || !text.trim() || Buffer.byteLength(text) > 8192) return null;
   const binding = Object.fromEntries(bindingKeys.map((key) => [key, event[key]]));
   const reference = item.ref_msg === undefined ? undefined : projectReference(item.ref_msg);
-  if (reference === null) return null;
+  if (reference === null || (!peer && reference?.unavailable)) return null;
   return {
     binding, text, reference, sourceId: raw.message_id, occurredAt: raw.create_time_ms,
     contextToken: typeof raw.context_token === 'string' ? raw.context_token : null,
@@ -55,19 +59,22 @@ function validateDirect(event, now) {
 }
 
 function projectReference(ref) {
-  if (!isRecord(ref)) return null;
+  if (!isRecord(ref)) return { value: {}, sourceIds: [], unavailable: true };
   const item = ref.message_item;
   const sourceIds = [ref.svr_id, item?.msg_id, ref.message_id, ref.msg_id].filter(validMessageId);
+  const unavailable = () => ({ value: {}, sourceIds, unavailable: true });
+  const text = item?.text_item?.text;
+  const { start, end, startindex, endindex, quotemd5 } = ref.partial_text ?? {};
+  if ([text, start, end, quotemd5].some((value) => typeof value === 'string' && value.includes(pairingPrefix))) return null;
   const projected = {};
   if (ref.svr_id !== undefined) {
-    if (!validMessageId(ref.svr_id)) return null;
+    if (!validMessageId(ref.svr_id)) return unavailable();
     projected.svr_id = ref.svr_id;
   }
   if (item !== undefined) {
-    if (!isRecord(item) || hasMedia(item) || (item.type !== undefined && item.type !== 1)) return null;
-    const text = item.text_item?.text;
-    if (text !== undefined && (typeof text !== 'string' || text.includes(pairingPrefix))) return null;
-    if (item.msg_id !== undefined && !validMessageId(item.msg_id)) return null;
+    if (!isRecord(item) || hasMedia(item) || (item.type !== undefined && item.type !== 1)) return unavailable();
+    if (text !== undefined && typeof text !== 'string') return unavailable();
+    if (item.msg_id !== undefined && !validMessageId(item.msg_id)) return unavailable();
     projected.message_item = {
       ...(item.type !== undefined ? { type: item.type } : {}),
       ...(item.msg_id !== undefined ? { msg_id: item.msg_id } : {}),
@@ -75,9 +82,8 @@ function projectReference(ref) {
     };
   }
   if (ref.partial_text !== undefined) {
-    const { start, end, startindex, endindex, quotemd5 } = ref.partial_text ?? {};
-    if (![start, end, quotemd5].every((value) => typeof value === 'string' && !value.includes(pairingPrefix)) ||
-        ![startindex, endindex].every(Number.isSafeInteger)) return null;
+    if (![start, end, quotemd5].every((value) => typeof value === 'string') ||
+        ![startindex, endindex].every(Number.isSafeInteger)) return unavailable();
     projected.partial_text = { start, end, startindex, endindex, quotemd5 };
   }
   return { value: projected, sourceIds };
@@ -246,15 +252,12 @@ export function createIlinkAdapter({
     const delivery = workerEnvelope(event, saved.enrollmentSourceId);
     if (!delivery || Buffer.byteLength(JSON.stringify(delivery)) > 8192 ||
         containedSecret(delivery, contextToken, saved.botToken)) return deny('source_rejected');
-    const expiresAt = Math.min(occurredAt, now()) + originalTtlMs;
+    const expiresAt = Math.min(occurredAt, now()) + inboundMaxAgeMs;
     if (expiresAt <= now()) return deny('source_rejected');
     if (getOriginal(sourceId)) return deny('duplicate');
     if (originals.size >= maxOriginals) return deny('intake_busy');
     const entry = { expiresAt, original: null };
     originals.set(sourceId, entry);
-    setTimeout(() => {
-      if (originals.get(sourceId) === entry) originals.delete(sourceId);
-    }, expiresAt - now()).unref();
     try {
       let proof;
       if (peer && attestBuildSource && text === peerBuildCommand) {
@@ -264,6 +267,9 @@ export function createIlinkAdapter({
       const response = await workerRequest('/personal/inbound', delivery, proof);
       const result = await readJson(response, 1024);
       if (response.status === 409 && result?.code === 'duplicate') return deny('duplicate');
+      if (peer && event.reference && response.status === 409 && matchesKeys(result, ['error']) && deniedQuotes.has(result.error)) {
+        return deny('source_rejected');
+      }
       if (peer && text === peerBuildCommand && response.status === 409 &&
           matchesKeys(result, ['error']) && result.error === 'peer_build_source_unavailable') {
         return deny('source_rejected');
@@ -283,8 +289,9 @@ export function createIlinkAdapter({
         return deny('project_rejected');
       }
       if (response.status !== 202 || result?.ok !== true || !isUuid(result.id)) return deny('intake_rejected');
-      if (getOriginal(sourceId) === entry) {
-        entry.original = { ...binding, sourceId, eventId: result.id, contextToken, expiresAt };
+      if (originals.get(sourceId) === entry && (peer || expiresAt > now())) {
+        if (peer) entry.expiresAt = now() + ownerReplyWindowMs + replyClaimMs;
+        entry.original = { ...binding, sourceId, eventId: result.id, contextToken, expiresAt: entry.expiresAt };
         if (peer && typeof rememberAttachmentContext === 'function') {
           void Promise.resolve().then(() => rememberAttachmentContext({
             binding: { ...binding }, eventId: result.id, sourceId, contextToken, observedAt: occurredAt,
@@ -300,6 +307,13 @@ export function createIlinkAdapter({
       }
       return { ok: true, eventId: result.id };
     } catch { return deny('intake_unavailable'); }
+    finally {
+      if (originals.get(sourceId) === entry) {
+        setTimeout(() => {
+          if (originals.get(sourceId) === entry) originals.delete(sourceId);
+        }, Math.max(1, entry.expiresAt - now())).unref();
+      }
+    }
   }
 
   async function report(path, data, ...isolationStates) {
@@ -343,7 +357,9 @@ export function createIlinkAdapter({
       binding: saved.binding, claim, now,
       async lookupOriginal({ sourceId }) {
         const original = getOriginal(sourceId)?.original;
-        return original?.eventId === claim.eventId ? original : null;
+        if (!original || original.eventId !== claim.eventId) return null;
+        if (isOwnerPeer(original) && claimRequestedAt >= original.expiresAt - replyClaimMs) return null;
+        return original;
       },
       async takePermit(data) {
         return (await workerRequest('/personal/replies/check', data)).status === 204;

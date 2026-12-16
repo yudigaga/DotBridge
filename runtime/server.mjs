@@ -16,7 +16,7 @@ import { createBuildDeliveryEndpoint, prepareBuildDelivery } from './build-deliv
 
 const workerModule = new URL('./v21-worker.mjs', import.meta.url);
 const shim = new URL('./worker-shim.mjs', import.meta.url).href;
-const expectedDigest = '342787822fe5fef38b9a0f2a7251159cdb4d50bf5bfa075b850fc3c77bd92a87';
+const expectedDigest = '77292a56e71285a87ff3d1bac43770549928827da4697f049985acbc082c6e98';
 if (createHash('sha256').update(readFileSync(workerModule)).digest('hex') !== expectedDigest) throw new Error('worker_bundle_hash_mismatch');
 const hook = registerHooks({
   resolve(specifier, context, next) {

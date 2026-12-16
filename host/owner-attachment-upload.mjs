@@ -2,7 +2,8 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { closeSync, lstatSync, openSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { inlineAttachmentBytes, selectedOriginalBytes } from '../offline/ilink/attachment-limits.mjs';
+import { inlineAttachmentBytes, selectedOriginalBytes, selectedLargeStageThresholdBytes,
+  selectedStagingBudgetMs, selectedHandoffBudgetMs, selectedRetryBudgetMs } from '../offline/ilink/attachment-limits.mjs';
 import { isAttachmentName } from '../offline/ilink/private-file-store.mjs';
 import { isUuid, matchesKeys } from '../src/http.js';
 
@@ -28,8 +29,6 @@ CREATE TABLE IF NOT EXISTS owner_attachment_reservations (
   event_id TEXT PRIMARY KEY NOT NULL, binding_key TEXT NOT NULL, subscription_id TEXT NOT NULL,
   grant_id TEXT NOT NULL, source_id TEXT NOT NULL, expires_at INTEGER NOT NULL
 ) STRICT`;
-const maxLifetimeMs = 120_000;
-const largeTransferMs = 10 * 60_000;
 const retainAfterExpiryMs = 2 * 60 * 60_000;
 const hex = value => typeof value === 'string' && /^[a-f0-9]{64}$(?![\s\S])/u.test(value);
 const id = value => typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,128}$(?![\s\S])/u.test(value);
@@ -89,8 +88,17 @@ export function createOwnerAttachmentUpload({ db, role, bindingKey, now = Date.n
   )`);
   const byToken = db.prepare(`SELECT ${permitColumns} FROM owner_attachment_uploads
     WHERE token_sha256 = ? AND binding_key = ? AND state IN ('issued', 'staging') AND expires_at > ?`);
-  const claim = db.prepare(`UPDATE owner_attachment_uploads SET state = 'staging'
-    WHERE event_id = ? AND file_id = ? AND binding_key = ? AND state = 'issued' AND expires_at > ?`);
+  const claim = db.prepare(`UPDATE owner_attachment_uploads AS target SET state = 'staging'
+    WHERE event_id = ? AND file_id = ? AND binding_key = ? AND state = 'issued' AND expires_at > ?
+    AND NOT EXISTS (
+      SELECT 1 FROM owner_attachment_uploads AS other
+        LEFT JOIN owner_attachment_submissions send ON send.event_id=other.event_id AND send.file_id=other.file_id
+      WHERE other.binding_key=target.binding_key AND other.event_id<>target.event_id
+        AND MAX(other.byte_count, target.byte_count)>? AND other.expires_at>?
+        AND other.state IN ('staging', 'staged') AND (send.event_id IS NULL OR send.outcome='submitting')
+    )`);
+  const limitHandoff = db.prepare(`UPDATE owner_attachment_uploads SET expires_at = ?
+    WHERE event_id = ? AND file_id = ? AND binding_key = ? AND state = 'staging' AND expires_at = ? AND expires_at > ?`);
   const finish = db.prepare(`UPDATE owner_attachment_uploads SET state = ?
     WHERE event_id = ? AND file_id = ? AND binding_key = ? AND state = 'staging' AND (? = 'failed' OR expires_at > ?)`);
 
@@ -118,8 +126,9 @@ export function createOwnerAttachmentUpload({ db, role, bindingKey, now = Date.n
           !id(input.sourceId) || !isAttachmentName(input.fileName, { allowApk: true }) || !hex(input.sha256) ||
           !Number.isSafeInteger(input.byteCount) || input.byteCount < 1 || input.byteCount > selectedOriginalBytes ||
           !Number.isSafeInteger(at) || !Number.isSafeInteger(input.expiresAt) || input.expiresAt <= at) return null;
-      if (/\.(png|jpg|jpeg)$/iu.test(input.fileName) && input.byteCount > inlineAttachmentBytes) return null;
-      const expiresAt = Math.min(input.expiresAt, at + (input.byteCount > inlineAttachmentBytes ? largeTransferMs : maxLifetimeMs));
+      const image = /\.(png|jpg|jpeg)$/iu.test(input.fileName);
+      if (image && input.byteCount > inlineAttachmentBytes) return null;
+      const expiresAt = Math.min(input.expiresAt, at + (image ? 120_000 : selectedStagingBudgetMs(input.byteCount)));
       const uploadToken = 'dbu_' + randomBytes(32).toString('base64url');
       // An expired ticket still prevents a replacement while its original event could be active.
       prune.run(at - retainAfterExpiryMs);
@@ -136,11 +145,22 @@ export function createOwnerAttachmentUpload({ db, role, bindingKey, now = Date.n
     },
     claim(permit) {
       const row = selected(permit);
-      return Boolean(live(row) && claim.run(row.eventId, row.fileId, bindingKey, now()).changes === 1);
+      if (!live(row)) return false;
+      const at = now();
+      return claim.run(row.eventId, row.fileId, bindingKey, at, selectedLargeStageThresholdBytes, at).changes === 1;
     },
     isStaging(permit) {
       const row = selected(permit);
       return Boolean(live(row) && row.state === 'staging');
+    },
+    preparePeerHandoff(permit) {
+      const row = selected(permit);
+      const at = now();
+      if (!live(row) || row.state !== 'staging' || row.expiresAt <= at) return null;
+      const expiresAt = Math.min(row.expiresAt, at + selectedHandoffBudgetMs(row.byteCount));
+      if (expiresAt < row.expiresAt && limitHandoff.run(expiresAt, row.eventId, row.fileId, bindingKey,
+        row.expiresAt, at).changes !== 1) return null;
+      return Object.freeze({ ...permit, expiresAt });
     },
     finish(permit, outcome) {
       if (outcome !== 'staged' && outcome !== 'failed') return false;
@@ -159,7 +179,8 @@ export function createOwnerAttachmentUpload({ db, role, bindingKey, now = Date.n
       try {
         if (await check(permit) !== true || !live(row)) outcome = 'rejected';
         else {
-          const response = await send(present(row, selectionKeys));
+          const response = await send(present(row, selectionKeys),
+            Math.min(row.expiresAt, now() + selectedRetryBudgetMs(row.byteCount)));
           if (['submitted', 'duplicate', 'rejected', 'native_attachment_unavailable'].includes(response?.outcome)) {
             outcome = response.outcome;
           }

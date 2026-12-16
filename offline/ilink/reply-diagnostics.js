@@ -1,4 +1,5 @@
 import { isRecord } from '../../src/http.js';
+import { cdnErrorMessage } from './cdn-error-diagnostic.mjs';
 
 const transportCodes = new Set([
   'timeout', 'network_error', 'aborted', 'http_error', 'redirect_rejected', 'invalid_response', 'invalid_input', 'unclassified',
@@ -22,15 +23,17 @@ const diagnosticCodes = {
       'upload_cdn_filekey_mismatch', 'upload_cdn_taskid_filekey_missing', 'upload_cdn_taskid_invalid']),
   },
   attachment_cdn_upload: {
-    progress: new Set(['upload_socket_ready', 'upload_body_queued', 'upload_response_headers']),
+    progress: new Set(['upload_socket_ready', 'upload_body_queued', 'upload_response_headers', 'upload_write_summary', 'upload_tcp_summary',
+      'upload_retry_scheduled']),
     ready: new Set(['encrypted_upload_ready']),
     rejected: new Set(['authorization_rejected', 'authorization_unavailable', 'provider_rejected',
       'invalid_response', 'timeout', 'aborted', 'network_error']),
   },
   attachment_submit: {
     started: new Set(['native_request_started']),
+    progress: new Set(['native_retry_scheduled']),
     submitted: new Set(['provider_accepted', 'provider_status_absent']),
-    rejected: new Set(['authorization_rejected', 'authorization_unavailable', 'provider_rejected', 'aborted', 'timeout']),
+    rejected: new Set(['authorization_rejected', 'authorization_unavailable', 'provider_rejected', 'preconnect_failed', 'aborted', 'timeout']),
     unknown: new Set(['invalid_fields', 'contradictory_status', ...transportCodes]),
   },
   reply_transport: { unknown: transportCodes },
@@ -46,6 +49,9 @@ const diagnosticCodes = {
 };
 
 const validHttpStatus = (value) => Number.isInteger(value) && value >= 100 && value <= 599;
+const tcpStatuses = new Set(['complete', 'partial', 'unavailable']);
+const tcpCounters = ['samples', 'sampleWindowMs', 'firstSampleDelayMs', 'lastSampleAgeMs', 'ackedBytes', 'sentBytes', 'retransmittedBytes', 'retransmittedSegments',
+  'receiveWindowLimitedMs', 'sendBufferLimitedMs', 'lastSendQueueBytes', 'lastUnsentBytes', 'lastReceiveWindowBytes'];
 
 function responseFieldType(response, name) {
   const field = Object.getOwnPropertyDescriptor(response, name);
@@ -80,7 +86,7 @@ export class IlinkSendError extends Error {
   }
 }
 
-export function emitReplyDiagnostic(log, stage, outcome, code, httpStatus, providerResponse) {
+export function emitReplyDiagnostic(log, stage, outcome, code, httpStatus, providerResponse, uploadProgress) {
   if (!Object.hasOwn(diagnosticCodes, stage)) return;
   const outcomes = diagnosticCodes[stage];
   if (!Object.hasOwn(outcomes, outcome) || !outcomes[outcome].has(code)) return;
@@ -88,6 +94,35 @@ export function emitReplyDiagnostic(log, stage, outcome, code, httpStatus, provi
   try {
     const shape = stage === 'reply_provider' && code === 'invalid_fields'
       ? { responseShape: providerResponseShape(providerResponse) } : {};
-    log?.({ stage, outcome, code, ...status, ...shape });
+    const upload = {};
+    if ((code === 'upload_retry_scheduled' || code === 'native_retry_scheduled') && isRecord(uploadProgress)) {
+      const { nextAttempt, retryDelayMs } = uploadProgress;
+      if (Number.isSafeInteger(nextAttempt) && nextAttempt >= 2 && nextAttempt <= 3) upload.nextAttempt = nextAttempt;
+      if (Number.isSafeInteger(retryDelayMs) && retryDelayMs >= 0) upload.retryDelayMs = retryDelayMs;
+    }
+    if (stage === 'attachment_cdn_upload' && code === 'upload_write_summary' && isRecord(uploadProgress)) {
+      for (const key of ['ciphertextBytes', 'offeredBytes', 'maxPendingBytes', 'elapsedMs']) {
+        const value = uploadProgress[key];
+        if (Number.isSafeInteger(value) && value >= 0) upload[key] = value;
+      }
+      if (typeof uploadProgress.bodyQueued === 'boolean') upload.bodyQueued = uploadProgress.bodyQueued;
+    }
+    if (stage === 'attachment_cdn_upload' && code === 'upload_tcp_summary' && isRecord(uploadProgress) &&
+        tcpStatuses.has(uploadProgress.status)) {
+      upload.tcp = { status: uploadProgress.status };
+      for (const key of tcpCounters) {
+        const value = uploadProgress[key];
+        if (Number.isSafeInteger(value) && value >= 0) upload.tcp[key] = value;
+      }
+    }
+    if (stage === 'attachment_cdn_upload' && outcome === 'rejected' && status.httpStatus >= 400) {
+      upload.cdnErrorMessagePresent = typeof providerResponse === 'string';
+      const error = cdnErrorMessage(providerResponse);
+      if (error) {
+        upload.cdnErrorMessage = error.message;
+        if (error.messageRedacted) upload.cdnErrorMessageRedacted = true;
+      }
+    }
+    log?.({ stage, outcome, code, ...status, ...shape, ...upload });
   } catch { /* Diagnostics never change delivery. */ }
 }

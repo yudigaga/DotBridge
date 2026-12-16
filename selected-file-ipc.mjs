@@ -5,7 +5,8 @@ import { Readable } from 'node:stream';
 import { createSelectedFileIngress } from './selected-file-ingress.mjs';
 import { createPickedFileHandoff } from './picked-file-handoff.mjs';
 import { matchesKeys, isUuid } from './src/http.js';
-import { selectedOriginalBytes } from './offline/ilink/attachment-limits.mjs';
+import { selectedOriginalBytes, selectedSubmitTimeoutMs, selectedSubmitOverheadMs,
+  selectedLargeStageThresholdBytes, selectedStageIpcTimeoutMs } from './offline/ilink/attachment-limits.mjs';
 import { isNativeMessageId } from './offline/ilink/send-result.js';
 
 const scopeFields = ['eventId', 'fileId', 'versionId', 'bindingKey', 'grantId', 'subscriptionId'];
@@ -70,7 +71,7 @@ export function createPeerFileProtocol({ handoff, readApprovedIntent, submitEven
     response.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store', connection: 'close' });
     response.end(JSON.stringify({ outcome }));
   }
-  return createServer({ maxHeaderSize: 4096, headersTimeout: 5000, requestTimeout: 24_000 }, async (incoming, outgoing) => {
+  return createServer({ maxHeaderSize: 4096, headersTimeout: 5000, requestTimeout: selectedStageIpcTimeoutMs }, async (incoming, outgoing) => {
     try {
       if (!ready() || signal?.aborted || incoming.method !== 'POST') return finish(outgoing, 404, 'not_available');
       const probe = incoming.url === contextPath && typeof hasContext === 'function';
@@ -124,9 +125,12 @@ export function createPeerFileProtocol({ handoff, readApprovedIntent, submitEven
 
 export function createPeerFileClient({ socketPath, signal } = {}) {
   if (typeof socketPath !== 'string' || !isAbsolute(socketPath)) throw refused();
-  async function call(path, scope, bytes) {
+  async function call(path, scope, bytes, deadline) {
     if (!scope || signal?.aborted) return null;
-    const timeout = AbortSignal.timeout(path === submitPath ? 120_000 : path === contextPath ? 5_000 : 30_000);
+    const timeoutMs = path === submitPath
+      ? deadline === undefined ? 505_000 : Math.min(selectedSubmitTimeoutMs, Math.max(1, deadline - Date.now() + selectedSubmitOverheadMs))
+      : path === contextPath ? 5_000 : bytes.length > selectedLargeStageThresholdBytes ? selectedStageIpcTimeoutMs : 30_000;
+    const timeout = AbortSignal.timeout(timeoutMs);
     const lifetime = signal ? AbortSignal.any([signal, timeout]) : timeout;
     const encoded = Buffer.from(JSON.stringify(scope)).toString('base64url');
     return new Promise(resolveResult => {
@@ -168,10 +172,12 @@ export function createPeerFileClient({ socketPath, signal } = {}) {
       const result = await call(discardPath, selection(input), Buffer.alloc(0));
       return result?.status === 200 && result.outcome === 'discarded';
     },
-    async submit(input) {
+    async submit(input, deadline) {
       const scope = selection(input);
-      if (!scope || signal?.aborted) return { outcome: 'rejected' };
-      const result = await call(submitPath, scope, Buffer.alloc(0)).catch(() => null);
+      if (!scope || signal?.aborted || deadline !== undefined && (!Number.isSafeInteger(deadline) || deadline <= Date.now())) {
+        return { outcome: 'rejected' };
+      }
+      const result = await call(submitPath, scope, Buffer.alloc(0), deadline).catch(() => null);
       if (result?.status === 404 && result.outcome === 'not_available') return { outcome: 'native_attachment_unavailable' };
       return { outcome: result?.status === 200 && submitOutcomes.has(result.outcome) ? result.outcome : 'unknown' };
     },
@@ -222,7 +228,7 @@ export function createSeoulSelectedFileContext({ enabled = false, directory, sig
 }
 
 export function createSeoulSelectedFileSubmit({ enabled = false, directory, signal } = {}) {
-  return async input => {
+  return async (input, deadline) => {
     if (enabled !== true) return { outcome: 'native_attachment_unavailable' };
     if (signal?.aborted) return { outcome: 'rejected' };
     let socketPath;
@@ -230,7 +236,7 @@ export function createSeoulSelectedFileSubmit({ enabled = false, directory, sign
       socketPath = await privateDirectory(directory);
       await privateSocket(socketPath);
     } catch { return { outcome: 'native_attachment_unavailable' }; }
-    return createPeerFileClient({ socketPath, signal }).submit(input);
+    return createPeerFileClient({ socketPath, signal }).submit(input, deadline);
   };
 }
 

@@ -7,11 +7,17 @@ import { selectedOriginalBytes } from './attachment-limits.mjs';
 const run = promisify(execFile);
 export const maxApkBytes = selectedOriginalBytes;
 
-export function createPinnedArchiveVerifier({ java, apksignerJar, spoolRoot, expectedSignerSha256 }) {
+const signerDigest = value => typeof value === 'string' && /^[a-f0-9]{64}$(?![\s\S])/u.test(value);
+
+export function createPinnedArchiveVerifier({ java, apksignerJar, spoolRoot, expectedSignerSha256,
+  additionalSignerSha256s = [], allowV3 = false }) {
   if (![java, apksignerJar, spoolRoot].every(path => typeof path === 'string' && isAbsolute(path)) ||
-      typeof expectedSignerSha256 !== 'string' || !/^[a-f0-9]{64}$(?![\s\S])/u.test(expectedSignerSha256)) {
+      !signerDigest(expectedSignerSha256) || !Array.isArray(additionalSignerSha256s) ||
+      !additionalSignerSha256s.every(signerDigest)) {
     throw new Error('Pinned archive verifier unavailable');
   }
+  const trusted = new Set([expectedSignerSha256, ...additionalSignerSha256s].map(value =>
+    'Signer #1 certificate SHA-256 digest: ' + value));
   return async function verify(bytes) {
     if (!Buffer.isBuffer(bytes) || bytes.length === 0 || bytes.length > maxApkBytes) return false;
     const root = await lstat(spoolRoot);
@@ -37,8 +43,9 @@ export function createPinnedArchiveVerifier({ java, apksignerJar, spoolRoot, exp
       }
       const lines = stdout.split(/\r?\n/u);
       const signers = lines.filter(line => /^Signer #\d+ certificate SHA-256 digest: /u.test(line));
-      return lines.includes('Verified using v2 scheme (APK Signature Scheme v2): true') &&
-        signers.length === 1 && signers[0] === 'Signer #1 certificate SHA-256 digest: ' + expectedSignerSha256;
+      return (lines.includes('Verified using v2 scheme (APK Signature Scheme v2): true') ||
+        allowV3 === true && lines.includes('Verified using v3 scheme (APK Signature Scheme v3): true')) &&
+        signers.length === 1 && trusted.has(signers[0]);
     } finally {
       await rm(file, { force: true });
       await rmdir(dir);

@@ -26,12 +26,14 @@ class IlinkUpdateError extends Error {
   }
 }
 
+function validUpdateId(id) {
+  return typeof id === 'string' && /^(?:0|[1-9][0-9]{0,19})$(?![\s\S])/.test(id) && BigInt(id) <= maxMessageId;
+}
+
 function preserveMessageId(key, value, context) {
-  if (key !== 'message_id') return value;
+  if ((key !== 'message_id' && key !== 'svr_id' && key !== 'msg_id') || typeof value !== 'number') return value;
   // Node 24 exposes the original numeric token even when the JS Number has rounded it.
-  const id = typeof value === 'number' ? context?.source : value;
-  if (typeof id !== 'string' || !/^(?:0|[1-9][0-9]{0,19})$/.test(id) || BigInt(id) > maxMessageId) throw unavailable();
-  return id;
+  return validUpdateId(context?.source) ? context.source : value;
 }
 
 async function pollIo(operation, signal) {
@@ -105,7 +107,8 @@ export function createIlinkUpdateClient({ request = fetch, timeoutMs = 35_000 } 
           (result.errcode !== undefined && result.errcode !== 0) ||
           (result.get_updates_buf !== undefined && !isOpaque(result.get_updates_buf, cursorLimit))) throw unavailable();
       const messages = result.msgs === undefined ? [] : result.msgs;
-      if (!Array.isArray(messages) || messages.length > messageLimit || !messages.every(isRecord)) throw unavailable();
+      if (!Array.isArray(messages) || messages.length > messageLimit || !messages.every((message) =>
+        isRecord(message) && (message.message_id === undefined || validUpdateId(message.message_id)))) throw unavailable();
       return { messages, cursor: result.get_updates_buf || cursor };
     } catch (error) {
       if (signal?.aborted) throw unavailable();

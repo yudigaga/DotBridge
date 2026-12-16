@@ -29,6 +29,10 @@ flowchart TD
   end
   task -->|普通文字或项目请求| text
   task -->|微信发来附件| attachment
+  textAck -->|明确委托的长任务| track[登记项目和原会话<br/>确认对应的执行轮]
+  track --> due[独立签名事件提醒 dot 检查到期任务]
+  due --> report[核对同一执行轮<br/>生成进度或最终结果]
+  report --> permit
 
   subgraph native[图片和文件原生回传]
     direction TB

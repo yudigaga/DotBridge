@@ -9,7 +9,7 @@
 - 准备支持远程 MCP 和 OAuth 的接入端，记录它给出的**完整 OAuth 回调 URI**。微信到 dot 的自动转发还需要接入端支持 `events/subscribe` 签名 webhook。
 - 先通过宿主可信的 iLink 授权流程完成本人 ClawBot 私聊配对。源码提供配对记录的读取和持久化接口，首次扫码由宿主完成。API 与 Peer 指向同一个 `DOTBRIDGE_ILINK_STATE_PARENT`。该父目录须归运行用户所有。宿主可通过[配对存储接口](../offline/ilink/credential-store.js)保存经授权获得的配对记录，接口会创建权限 `0700` 的配对子目录和 `0600` 的记录文件。API 缺少有效配对会停止启动。
 
-使用带 `@dot` 的主分支源码。克隆时保留 LF 换行，因为 API 启动会校验内嵌 Worker 的字节内容。
+使用正式源码包或主分支源码。克隆时保留 LF 换行，因为 API 启动会校验内嵌 Worker 的字节内容。
 
 ```bash
 git clone --config core.autocrlf=false https://github.com/yudigaga/DotBridge.git
@@ -116,7 +116,7 @@ node --env-file="$HOME/.config/dotbridge/peer.env" offline/ilink/peer-run.js ser
 
 1. 在已绑定的 ClawBot 本人私聊里发送 `@dot #示例项目 查一下进度`，将 `示例项目` 换成 dot 有权限访问的项目名。
 2. 确认 dot 收到事件，回复回到原私聊。也可发送 `点桥：#示例项目 查一下进度`。自动模式支持直接以 `#项目名 指令` 开头。
-3. 如需跟进某句话，在微信里引用该消息并发送问题。成功识别的引用随事件的 `quote` 字段传给 dot。
+3. 如需跟进某句话，在微信里引用该消息并发送追问。可核实的引用放在事件的 `quote` 字段。自动模式下，引用不可核实时仍会转发你自己写的普通正文。
 4. 长回复按原文每片最多 1600 个 UTF‑8 字节顺序发送。单次入队的 `JSON.stringify(text)` 上限为 6400 个 UTF‑8 字节。某片发送失败或结果不明时会停止后续片。
 
 ## 可选主动派发
@@ -124,6 +124,8 @@ node --env-file="$HOME/.config/dotbridge/peer.env" offline/ilink/peer-run.js ser
 首次接通普通收发时保持主动派发关闭。主动发送只面向当前绑定的本人私聊，需要独立 `proactive-dispatch-key`、由宿主核实的当前绑定指纹，以及有效的同绑定私聊上下文。
 
 启用时，API 设置 `DOTBRIDGE_ALLOW_BUSINESS=1`、`DOTBRIDGE_ALLOW_PROACTIVE=1` 和 `DOTBRIDGE_PROACTIVE_BINDING_FINGERPRINT`。Peer 设置 `DOTBRIDGE_PEER_CONTEXT_CACHE=1`。派发进程按 [proactive.env.example](../examples/proactive.env.example) 配置并设 `DOTBRIDGE_ALLOW_PROACTIVE_DISPATCH=1`，使用独立的 `dotbridge-proactive-dispatch.service` systemd 身份和凭据投影。连接端需重新明确授予 `personal:proactive`。使用 `queue_personal_proactive` 入队，用 `get_personal_proactive_status` 按同一 `requestId` 查询。出现 `pending_confirmation` 时，保留原请求并到手机确认收件。
+
+以上收发和主动派发通过验证后，可按[长任务接续](task-resume.md)接入独立任务检查事件。
 
 ## 排查
 

@@ -19,8 +19,14 @@ API 与唯一微信 Peer 使用同一个附件目录，环境变量为 `DOTBRIDG
 
 原生图片使用 PNG 或 JPEG。部署自己的项目工作流时，请自行接入经过授权的原件读取或生成过程。
 
+普通文件最多 100 MiB，PNG 和 JPEG 内联图片最多 8 MiB。上传窗口仍以服务端返回的授权期限为准。普通文件暂时无法上传至 CDN 时，点桥最多尝试三次，每次使用新的上传地址。微信发送接口明确限流拒收或请求确定尚未发出时，可以用同一条消息标识再试一次。发送结果不明时保留原状态供查询。
+
+如需回传 APK，在 Peer 上配置 `DOTBRIDGE_SELECTED_APK_JAVA`、`DOTBRIDGE_SELECTED_APK_VERIFIER` 和 `DOTBRIDGE_SELECTED_APK_CERT_SHA256`。使用本机 Java、Android SDK 的 APK 验签工具，以及受信签名证书的 SHA-256 指纹。可通过 `DOTBRIDGE_SELECTED_APK_ADDITIONAL_CERT_SHA256S` 配置多个受信指纹，以逗号分隔。发送前会检查 APK v2 或 v3 签名。
+
 ## 查看日志
 
 API 的 `dotbridge.personal_receipt` 记录首次回执或拒绝原因。Peer 的 `attachment_cdn_upload` 会记录 `upload_socket_ready`、`upload_body_queued`、`upload_response_headers`。本地写入只说明请求体已交给本地 socket。收到响应头后可读取 HTTP 状态码，图片最终提交结果在 `attachment_submit` 中查看。
+
+Linux 上可通过 `/usr/bin/ss` 补充本次连接的 TCP 进度。工具不可用时，其余日志和传输流程照常工作。
 
 日志使用脱敏关联值，排障时无需复制签名上传地址、正文、配对或授权数据。

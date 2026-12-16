@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isUuid, matchesKeys } from '../../src/http.js';
 import { ownerPeerBinding } from '../../wechat/scope.js';
-import { inlineAttachmentBytes, selectedOriginalBytes } from './attachment-limits.mjs';
+import { inlineAttachmentBytes, selectedOriginalBytes, selectedHandoffBudgetMs } from './attachment-limits.mjs';
 import { createEventAttachments } from './event-attachments.mjs';
 import { createIlinkFileTransport } from './file-transport.mjs';
 import { createOwnerAttachmentSender } from './owner-attachment-sender.mjs';
@@ -166,7 +166,8 @@ export function createPeerAttachmentEgress({
               record.versionId === 'sha256-' + record.sha256 &&
               opaque(record.sourceId) && opaque(record.approvalId) && Number.isSafeInteger(record.byteCount) &&
               record.byteCount > 0 && record.byteCount <= (/\.(?:png|jpe?g)$/iu.test(record.name) ? inlineAttachmentBytes : selectedOriginalBytes) &&
-              Number.isSafeInteger(record.expiresAt) && record.expiresAt > now() && record.expiresAt - now() <= eventContextMs
+              Number.isSafeInteger(record.expiresAt) && record.expiresAt > now() &&
+              record.expiresAt - now() <= selectedHandoffBudgetMs(record.byteCount)
               ? Object.freeze({ ...record }) : null;
           };
           const approval = await read();

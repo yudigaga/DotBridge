@@ -1,9 +1,12 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomInt } from 'node:crypto';
 import { channel } from 'node:diagnostics_channel';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 import { isRecord } from '../../src/http.js';
-import { eventArtifactBytes, inlineAttachmentBytes, selectedOriginalBytes } from './attachment-limits.mjs';
+import { eventArtifactBytes, inlineAttachmentBytes, selectedOriginalBytes, selectedRetryBudgetMs,
+  selectedUploadAttempts, selectedUploadBudgetMs } from './attachment-limits.mjs';
+import { createCdnTcpTelemetry } from './cdn-tcp-telemetry.mjs';
 import { createOneShotSender } from './once-adapter.js';
 import { emitReplyDiagnostic, IlinkSendError } from './reply-diagnostics.js';
 import { classifySendResult, isNativeMessageId } from './send-result.js';
@@ -11,12 +14,18 @@ import { classifySendResult, isNativeMessageId } from './send-result.js';
 export const MAX_NATIVE_FILE_BYTES = inlineAttachmentBytes;
 const cdn = 'https://novac2c.cdn.weixin.qq.com/c2c';
 const uploadParametersUrl = 'https://ilinkai.weixin.qq.com/ilink/bot/getuploadurl';
+const nativeSendOrigin = 'https://ilinkai.weixin.qq.com';
+const nativeSendPath = '/ilink/bot/sendmessage';
 const queryKey = 'encrypted_query_param';
 const jsonLimit = 8192;
+const uploadChunkBytes = 64 * 1024;
 const hexKey = /^[0-9a-f]{32}$/iu;
 const pngHeader = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
 const paddedSize = (size) => (Math.floor(size / 16) + 1) * 16;
 const md5 = (bytes) => createHash('md5').update(bytes).digest('hex');
+const transientUploadStatus = new Set([408, 429, 500, 502, 503, 504]);
+const nativePreconnectCodes = new Set(['UND_ERR_CONNECT_TIMEOUT', 'ECONNREFUSED', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH']);
+const nativeRateLimitDelayMs = 15_000;
 
 class AttachmentTransportError extends Error {}
 
@@ -61,33 +70,145 @@ function boundedSignal(signal, milliseconds) {
   return signal ? AbortSignal.any([signal, deadline]) : deadline;
 }
 
-async function observeUpload(url, diagnostic, operation) {
+function uploadBody(plaintext, key, signal) {
+  let offset = 0;
+  let complete = false;
+  const cipher = createCipheriv('aes-128-ecb', key, null);
+  const stream = new ReadableStream({
+    pull(controller) {
+      signal.throwIfAborted();
+      const end = Math.min(plaintext.length, offset + uploadChunkBytes);
+      const chunk = cipher.update(plaintext.subarray(offset, end));
+      if (chunk.length) controller.enqueue(chunk);
+      offset = end;
+      if (offset === plaintext.length) {
+        controller.enqueue(cipher.final());
+        controller.close();
+        complete = true;
+      }
+    },
+    cancel() { cipher.destroy(); },
+  });
+  return { stream, complete: () => complete };
+}
+
+function retryAfterMs(value) {
+  if (typeof value !== 'string' || value.length > 64) return undefined;
+  const trimmed = value.trim();
+  if (/^\d+$/u.test(trimmed)) return Number(trimmed) * 1000;
+  const deadline = Date.parse(trimmed);
+  return Number.isFinite(deadline) ? Math.max(0, deadline - Date.now()) : undefined;
+}
+
+function errorCode(error) {
+  return error?.cause?.code ?? error?.code;
+}
+
+function rateLimited(result) {
+  return isRecord(result) && result.ret === -2 && typeof result.errmsg === 'string' &&
+    result.errmsg.trim().toLowerCase() === 'rate limited' && !Object.hasOwn(result, 'message_id') &&
+    (!Object.hasOwn(result, 'errcode') || result.errcode === -2) &&
+    (!Object.hasOwn(result, 'success') || result.success === false);
+}
+
+function nativeRetrySender(request, probe) {
+  const requestScope = new AsyncLocalStorage();
+  const nativeRequests = new Set();
+  const hooks = [
+    [channel('undici:request:create'), ({ request: native }) => {
+      if (requestScope.getStore() === probe && native.method === 'POST' && native.path === nativeSendPath &&
+          String(native.origin) === nativeSendOrigin) nativeRequests.add(native);
+    }],
+    [channel('undici:client:sendHeaders'), ({ request: native }) => {
+      if (nativeRequests.has(native)) probe.dispatched = true;
+    }],
+  ];
+  const sendOnce = createOneShotSender({ async request(url, options) {
+    try {
+      const response = await requestScope.run(probe, () => request(url, options));
+      if (!options.signal.aborted && response?.status === 429 && !response.redirected &&
+          (!response.url || response.url === url.href)) {
+        probe.httpThrottled = true;
+        probe.retryAfter = retryAfterMs(response.headers?.get?.('retry-after'));
+      }
+      return response;
+    } catch (error) {
+      probe.preconnectFailure = !options.signal.aborted && nativeRequests.size > 0 &&
+        !probe.dispatched && nativePreconnectCodes.has(errorCode(error));
+      throw error;
+    }
+  } });
+  return async input => {
+    for (const [event, handler] of hooks) event.subscribe(handler);
+    try { return await sendOnce(input); }
+    finally { for (const [event, handler] of hooks) event.unsubscribe(handler); }
+  };
+}
+
+async function observeUpload(url, diagnostic, operation, largeUploadBytes) {
   if (typeof diagnostic !== 'function') return operation();
   const scope = {};
   const path = url.pathname + url.search;
   let trackedRequest;
+  let socket;
+  let tcpTelemetry;
+  let tcpSummary;
+  let offeredBytes = 0;
+  let maxPendingBytes = 0;
+  let bodyQueued = false;
+  const started = performance.now();
   const report = (code, status) => emitReplyDiagnostic(diagnostic, 'attachment_cdn_upload', 'progress', code, status);
+  const finishTcp = () => {
+    if (tcpTelemetry && !tcpSummary) tcpSummary = tcpTelemetry.finish();
+  };
   const subscriptions = [
     [channel('undici:request:create'), ({ request }) => {
       if (uploadScope.getStore() === scope && !trackedRequest && request.method === 'POST' && request.path === path) {
         trackedRequest = request;
       }
     }],
-    [channel('undici:client:sendHeaders'), ({ request }) => {
-      if (request === trackedRequest) report('upload_socket_ready');
+    [channel('undici:client:sendHeaders'), ({ request, socket: currentSocket }) => {
+      if (request !== trackedRequest) return;
+      socket = currentSocket;
+      tcpTelemetry ??= createCdnTcpTelemetry(socket);
+      report('upload_socket_ready');
     }],
     [channel('undici:request:bodySent'), ({ request }) => {
-      if (request === trackedRequest) report('upload_body_queued');
+      if (request !== trackedRequest) return;
+      bodyQueued = true;
+      report('upload_body_queued');
     }],
     [channel('undici:request:headers'), ({ request, response }) => {
-      if (request === trackedRequest && response.statusCode >= 200) report('upload_response_headers', response.statusCode);
+      if (request !== trackedRequest || response.statusCode < 200) return;
+      finishTcp();
+      report('upload_response_headers', response.statusCode);
+    }],
+    [channel('undici:request:error'), ({ request }) => {
+      if (request === trackedRequest) finishTcp();
     }],
   ];
+  if (largeUploadBytes !== undefined) {
+    subscriptions.push([channel('undici:request:bodyChunkSent'), ({ request, chunk }) => {
+      if (request !== trackedRequest || !(chunk instanceof Uint8Array)) return;
+      offeredBytes = Math.min(largeUploadBytes, offeredBytes + chunk.byteLength);
+      maxPendingBytes = Math.max(maxPendingBytes, socket?.writableLength ?? 0);
+    }]);
+  }
   for (const [source, observe] of subscriptions) source.subscribe(observe);
   try {
     return await uploadScope.run(scope, operation);
   } finally {
     for (const [source, observe] of subscriptions) source.unsubscribe(observe);
+    finishTcp();
+    void tcpSummary?.then(tcp => {
+      if (tcp) emitReplyDiagnostic(diagnostic, 'attachment_cdn_upload', 'progress', 'upload_tcp_summary', undefined, undefined, tcp);
+    }).catch(() => {});
+    if (largeUploadBytes !== undefined) {
+      emitReplyDiagnostic(diagnostic, 'attachment_cdn_upload', 'progress', 'upload_write_summary', undefined, undefined, {
+        ciphertextBytes: largeUploadBytes, offeredBytes, maxPendingBytes, bodyQueued,
+        elapsedMs: Math.floor(performance.now() - started),
+      });
+    }
   }
 }
 
@@ -272,7 +393,7 @@ export function createIlinkFileTransport({ request, eventArtifacts = false, sele
     });
     if (options.signal.aborted || !response || response.redirected ||
         (response.url && response.url !== url.href) || response.status !== 200) {
-      rejectedStatus?.(response?.status);
+      rejectedStatus?.(response?.status, response);
       discard(response);
       fail('attachment_provider_rejected', !response ? 'download_response_body'
         : response.redirected || (response.url && response.url !== url.href) ? 'download_response_redirect'
@@ -320,7 +441,8 @@ export function createIlinkFileTransport({ request, eventArtifacts = false, sele
 
   async function sendMedia({ botToken, contextToken, toUserId, name, bytes, clientId, signal, stillAuthorized, diagnostic } = {}, image) {
     let stage = 'attachment_parameters';
-    const report = (outcome, code, status) => emitReplyDiagnostic(diagnostic, stage, outcome, code, status);
+    const report = (outcome, code, status, providerResponse, progress) =>
+      emitReplyDiagnostic(diagnostic, stage, outcome, code, status, providerResponse, progress);
     if (!opaque(botToken) || !opaque(contextToken) || !opaque(toUserId, 256) || !opaque(clientId, 128) ||
         (image ? typeof stillAuthorized !== 'function' : !filename(name)) || !(bytes instanceof Uint8Array) ||
         bytes.byteLength === 0 || bytes.byteLength > (image ? MAX_NATIVE_FILE_BYTES : outboundFileLimit)) {
@@ -329,15 +451,27 @@ export function createIlinkFileTransport({ request, eventArtifacts = false, sele
     }
     let submittedAttempt = false;
     let unsuccessfulStatus;
+    let cdnErrorHeader;
     let readingParameters = false;
     let bounded;
+    let failedAttemptReason;
     try {
-      const plaintext = Buffer.from(bytes);
+      const retrySelectedFile = selectedOriginals === true && !image;
+      const plaintext = retrySelectedFile && Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
       if (image && !recognizedImage(plaintext)) {
         report('rejected', 'invalid_input');
         return { outcome: 'rejected' };
       }
-      bounded = boundedSignal(signal, plaintext.length > eventArtifactBytes ? 90_000 : 25_000);
+      const largeSelectedFile = retrySelectedFile && plaintext.length > inlineAttachmentBytes;
+      const attemptBudget = retrySelectedFile ? selectedUploadBudgetMs(plaintext.length) : 25_000;
+      const totalBudget = retrySelectedFile ? selectedRetryBudgetMs(plaintext.length) : attemptBudget;
+      const maxAttempts = retrySelectedFile ? selectedUploadAttempts : 1;
+      const deadlineAt = performance.now() + totalBudget;
+      bounded = boundedSignal(signal, totalBudget);
+      const remainingBudget = () => Math.floor(deadlineAt - performance.now());
+      const ciphertextLength = paddedSize(plaintext.length);
+      const rawDigest = md5(plaintext);
+      const usedUploads = new Set();
       const captureStatus = status => { unsuccessfulStatus = status; };
       const permitted = async () => {
         try {
@@ -350,67 +484,171 @@ export function createIlinkFileTransport({ request, eventArtifacts = false, sele
           return false;
         }
       };
-      if (!await permitted()) return { outcome: 'rejected' };
-      const key = randomBytes(16);
-      const filekey = randomBytes(16).toString('hex');
-      const ciphertext = crypt(createCipheriv, plaintext, key);
-      const params = await exactRequest(new URL(uploadParametersUrl), {
-        method: 'POST',
-        signal: bounded,
-        headers: {
-          'Content-Type': 'application/json', AuthorizationType: 'ilink_bot_token',
-          Authorization: 'Bearer ' + botToken, 'iLink-App-Id': 'bot', 'iLink-App-ClientVersion': '196608',
-          'X-WECHAT-UIN': Buffer.from(String(randomBytes(4).readUInt32BE()), 'ascii').toString('base64'),
-        },
-        body: JSON.stringify({
-          filekey, media_type: image ? 1 : 3, to_user_id: toUserId, rawsize: plaintext.length,
-          rawfilemd5: md5(plaintext), filesize: ciphertext.length, no_need_thumb: true, aeskey: key.toString('hex'),
-          base_info: { channel_version: '3.0.0-beta-1', bot_agent: 'DotBridge/0.2.0-rc.5' },
-        }),
-      }, captureStatus);
-      readingParameters = true;
-      const meta = JSON.parse(new TextDecoder('utf8', { fatal: true }).decode(
-        await boundedBody(params, bounded, jsonLimit),
-      ));
-      readingParameters = false;
-      if (!isRecord(meta)) fail('attachment_response_invalid');
-      if ((meta.ret !== undefined && meta.ret !== 0) ||
-          (meta.errcode !== undefined && meta.errcode !== 0)) fail('attachment_provider_rejected');
-      report('ready', 'upload_parameters_ready');
-      stage = 'attachment_cdn_upload';
-      if (!await permitted()) return { outcome: 'rejected' };
-      stage = 'attachment_cdn_locator';
-      const url = cdnUrl('upload', meta.upload_full_url, meta.upload_param, filekey);
-      report('ready', url.searchParams.has('taskid') ? 'upload_cdn_taskid'
-        : meta.upload_full_url?.trim() ? 'upload_cdn_full_url' : 'upload_cdn_parameter_fallback');
-      stage = 'attachment_cdn_upload';
-      const upload = await observeUpload(url, diagnostic, () => exactRequest(url, {
-        method: 'POST', signal: bounded, headers: { 'Content-Type': 'application/octet-stream' }, body: ciphertext,
-      }, captureStatus));
-      const param = upload.headers.get('x-encrypted-param');
-      discard(upload);
-      if (!opaque(param)) fail('attachment_response_invalid');
-      report('ready', 'encrypted_upload_ready');
+      let param;
+      let aesKey;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        stage = 'attachment_parameters';
+        unsuccessfulStatus = undefined;
+        cdnErrorHeader = undefined;
+        readingParameters = false;
+        failedAttemptReason = undefined;
+        bounded.throwIfAborted();
+        if (!await permitted()) return { outcome: 'rejected' };
+        const timeLeft = remainingBudget();
+        if (retrySelectedFile && timeLeft <= 0) throw new DOMException('Upload budget exhausted', 'TimeoutError');
+        const cancelAttempt = retrySelectedFile ? new AbortController() : null;
+        const attemptDeadline = cancelAttempt ? AbortSignal.timeout(Math.min(attemptBudget, timeLeft)) : null;
+        const attemptSignal = cancelAttempt ? AbortSignal.any([bounded, attemptDeadline, cancelAttempt.signal]) : bounded;
+        let cdnRequestStarted = false;
+        let httpRetry = false;
+        let retryAfter;
+        let retryDelay;
+        let incompleteUpload = false;
+        let complete = false;
+        const key = randomBytes(16);
+        const filekey = randomBytes(16).toString('hex');
+        try {
+          const params = await exactRequest(new URL(uploadParametersUrl), {
+            method: 'POST',
+            signal: attemptSignal,
+            headers: {
+              'Content-Type': 'application/json', AuthorizationType: 'ilink_bot_token',
+              Authorization: 'Bearer ' + botToken, 'iLink-App-Id': 'bot', 'iLink-App-ClientVersion': '196608',
+              'X-WECHAT-UIN': Buffer.from(String(randomBytes(4).readUInt32BE()), 'ascii').toString('base64'),
+            },
+            body: JSON.stringify({
+              filekey, media_type: image ? 1 : 3, to_user_id: toUserId, rawsize: plaintext.length,
+              rawfilemd5: rawDigest, filesize: ciphertextLength, no_need_thumb: true, aeskey: key.toString('hex'),
+              base_info: { channel_version: '3.0.0-beta-1', bot_agent: 'DotBridge/0.2.0-rc.5' },
+            }),
+          }, captureStatus);
+          readingParameters = true;
+          const meta = JSON.parse(new TextDecoder('utf8', { fatal: true }).decode(
+            await boundedBody(params, attemptSignal, jsonLimit),
+          ));
+          readingParameters = false;
+          if (!isRecord(meta)) fail('attachment_response_invalid');
+          if ((meta.ret !== undefined && meta.ret !== 0) ||
+              (meta.errcode !== undefined && meta.errcode !== 0)) fail('attachment_provider_rejected');
+          report('ready', 'upload_parameters_ready');
+          stage = 'attachment_cdn_upload';
+          if (!await permitted()) return { outcome: 'rejected' };
+          stage = 'attachment_cdn_locator';
+          const url = cdnUrl('upload', meta.upload_full_url, meta.upload_param, filekey);
+          if (retrySelectedFile) {
+            const locator = url.searchParams.get(queryKey);
+            if (usedUploads.has(locator)) fail('attachment_url_rejected');
+            usedUploads.add(locator);
+          }
+          report('ready', url.searchParams.has('taskid') ? 'upload_cdn_taskid'
+            : meta.upload_full_url?.trim() ? 'upload_cdn_full_url' : 'upload_cdn_parameter_fallback');
+          stage = 'attachment_cdn_upload';
+          const streamed = largeSelectedFile ? uploadBody(plaintext, key, attemptSignal) : null;
+          const body = streamed?.stream ?? crypt(createCipheriv, plaintext, key);
+          const upload = await observeUpload(url, diagnostic, () => {
+            attemptSignal.throwIfAborted();
+            cdnRequestStarted = true;
+            return exactRequest(url, {
+              method: 'POST', signal: attemptSignal,
+              headers: { 'Content-Type': 'application/octet-stream',
+                ...(streamed && { 'Content-Length': String(ciphertextLength) }) },
+              body, ...(streamed && { duplex: 'half' }),
+            }, (status, response) => {
+              captureStatus(status);
+              if (typeof diagnostic === 'function' && status >= 400) cdnErrorHeader = response.headers?.get?.('x-error-message');
+              if (transientUploadStatus.has(status) && !response.redirected && (!response.url || response.url === url.href)) {
+                httpRetry = true;
+                retryAfter = retryAfterMs(response.headers?.get?.('retry-after'));
+              }
+            });
+          }, largeSelectedFile ? ciphertextLength : undefined);
+          param = upload.headers.get('x-encrypted-param');
+          discard(upload);
+          incompleteUpload = param === null || param === '' || Boolean(streamed && !streamed.complete());
+          if (!opaque(param) || (streamed && !streamed.complete())) fail('attachment_response_invalid');
+          aesKey = Buffer.from(key.toString('hex'), 'ascii').toString('base64');
+          report('ready', 'encrypted_upload_ready');
+          complete = true;
+        } catch (error) {
+          if (attemptSignal.aborted) failedAttemptReason = attemptSignal.reason;
+          const attemptTimedOut = attemptDeadline?.aborted && attemptSignal.reason === attemptDeadline.reason;
+          const reset = !attemptSignal.aborted && errorCode(error) === 'ECONNRESET';
+          if (!cdnRequestStarted || attempt >= maxAttempts || bounded.aborted ||
+              !(httpRetry || attemptTimedOut || reset || incompleteUpload)) throw error;
+          retryDelay = Math.max(retryAfter ?? 0, 250 * 2 ** (attempt - 1) + randomInt(126));
+          if (retryDelay >= remainingBudget()) throw error;
+          report('rejected', httpRetry ? 'provider_rejected' : attemptTimedOut ? 'timeout' :
+            incompleteUpload ? 'invalid_response' : 'network_error', unsuccessfulStatus, cdnErrorHeader);
+        } finally {
+          if (!complete) cancelAttempt?.abort();
+          key.fill(0);
+        }
+        if (complete) break;
+        if (!await permitted()) return { outcome: 'rejected' };
+        report('progress', 'upload_retry_scheduled', unsuccessfulStatus, undefined,
+          { nextAttempt: attempt + 1, retryDelayMs: retryDelay });
+        await sleep(retryDelay, undefined, { signal: bounded });
+      }
       stage = 'attachment_submit';
       if (!await permitted()) return { outcome: 'rejected' };
       bounded.throwIfAborted();
       const media = {
         encrypt_query_param: param,
-        aes_key: Buffer.from(key.toString('hex'), 'ascii').toString('base64'), encrypt_type: 1,
+        aes_key: aesKey, encrypt_type: 1,
       };
-      const item = image ? { type: 2, image_item: { media, mid_size: ciphertext.length } }
+      const item = image ? { type: 2, image_item: { media, mid_size: ciphertextLength } }
         : { type: 4, file_item: { file_name: name, len: String(plaintext.length), media } };
-      submittedAttempt = true;
-      report('started', 'native_request_started');
-      const result = await send({
-        botToken, signal: bounded, body: { msg: {
+      const nativeInput = { botToken, signal: bounded, body: { msg: {
           from_user_id: '', to_user_id: toUserId, client_id: clientId, message_type: 2, message_state: 2,
           context_token: contextToken, item_list: [item],
-        } },
-      });
+      } } };
+      let result;
+      for (let attempt = 1; ; attempt++) {
+        const probe = {};
+        let retryAfter;
+        let status;
+        let refusal = 'provider_rejected';
+        submittedAttempt = true;
+        report('started', 'native_request_started');
+        try {
+          result = await (retrySelectedFile ? nativeRetrySender(request, probe) : send)(nativeInput);
+          if (!retrySelectedFile || !rateLimited(result)) break;
+          retryAfter = nativeRateLimitDelayMs;
+        } catch (error) {
+          if (!retrySelectedFile) throw error;
+          if (probe.preconnectFailure) {
+            retryAfter = 0;
+            refusal = 'preconnect_failed';
+          } else if (probe.httpThrottled && error instanceof IlinkSendError && error.code === 'http_error' &&
+              error.httpStatus === 429) {
+            status = 429;
+            retryAfter = Math.max(probe.retryAfter ?? 0, nativeRateLimitDelayMs);
+          } else throw error;
+        }
+        // Only a proven non-acceptance can reach this point. The media locator,
+        // message body, and client ID are identical for the optional second call.
+        const retryDelay = Math.max(retryAfter, 250 + randomInt(126));
+        if (attempt >= 2 || bounded.aborted || retryDelay >= remainingBudget()) {
+          report('rejected', refusal, status);
+          return { outcome: 'rejected' };
+        }
+        if (!await permitted()) return { outcome: 'rejected' };
+        report('progress', 'native_retry_scheduled', status, undefined,
+          { nextAttempt: attempt + 1, retryDelayMs: retryDelay });
+        try { await sleep(retryDelay, undefined, { signal: bounded }); }
+        catch {
+          report('rejected', bounded.reason?.name === 'TimeoutError' ? 'timeout' : 'aborted');
+          return { outcome: 'rejected' };
+        }
+        if (!await permitted()) return { outcome: 'rejected' };
+      }
       // The REST transport's success alone does not establish attachment submission.
       if (!isRecord(result) || (!Number.isSafeInteger(result.ret) && !isNativeMessageId(result.message_id))) {
         report('unknown', 'invalid_fields');
+        return { outcome: 'unknown' };
+      }
+      if (retrySelectedFile && Number.isSafeInteger(result.ret) && result.ret !== 0 && isNativeMessageId(result.message_id)) {
+        report('unknown', 'contradictory_status');
         return { outcome: 'unknown' };
       }
       const { outcome } = classifySendResult(result, null, (id) => id.includes(botToken) || id.includes(contextToken),
@@ -422,11 +660,12 @@ export function createIlinkFileTransport({ request, eventArtifacts = false, sele
       else if (stage === 'attachment_cdn_locator') report('rejected', failureDetails.get(error) ?? 'locator_rejected');
       else {
         let code = 'network_error';
-        if (bounded?.aborted) code = bounded.reason?.name === 'TimeoutError' ? 'timeout' : 'aborted';
+        if (bounded?.aborted || failedAttemptReason) code = (bounded?.reason ?? failedAttemptReason)?.name === 'TimeoutError' ? 'timeout' : 'aborted';
+        else if (error?.name === 'TimeoutError') code = 'timeout';
         else if (error instanceof AttachmentTransportError) code = error.message === 'attachment_provider_rejected'
           ? 'provider_rejected' : 'invalid_response';
         else if (readingParameters) code = 'invalid_response';
-        report('rejected', code, unsuccessfulStatus);
+        report('rejected', code, unsuccessfulStatus, cdnErrorHeader);
       }
       return { outcome: submittedAttempt ? 'unknown' : 'rejected' };
     }

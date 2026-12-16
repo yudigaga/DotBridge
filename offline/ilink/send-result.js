@@ -44,13 +44,12 @@ export function classifySendResult(result, sourceId, containsSecret, onClassifie
     onClassified?.(outcome, code);
     return replyId ? { outcome, replyId } : { outcome };
   };
-  // Tencent can omit ret and return only its native message ID. This acknowledges
-  // submission, not handset delivery, and does not create a reply reference.
+  // An authenticated ID-only response supplies the native key for the reply cache.
   if (isRecord(result) && Object.getPrototypeOf(result) === Object.prototype &&
       (matchesKeys(result, []) || (matchesKeys(result, ['errmsg']) && result.errmsg === '') ||
         (matchesKeys(result, ['message_id']) && isNativeMessageId(result.message_id) &&
           result.message_id !== sourceId && !containsSecret(result.message_id)))) {
-    return finish('submitted', 'provider_status_absent');
+    return finish('submitted', 'provider_status_absent', result.message_id);
   }
   if (!isRecord(result) || !Number.isSafeInteger(result.ret) ||
       (result.success !== undefined && typeof result.success !== 'boolean') ||

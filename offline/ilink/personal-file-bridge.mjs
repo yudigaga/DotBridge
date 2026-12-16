@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { emitReplyDiagnostic } from './reply-diagnostics.js';
 import { isRecord, isUuid, matchesKeys } from '../../src/http.js';
 import { ownerPeerBinding } from '../../wechat/scope.js';
-import { eventArtifactBytes, selectedOriginalBytes } from './attachment-limits.mjs';
+import { eventArtifactBytes, selectedOriginalBytes, selectedHandoffBudgetMs } from './attachment-limits.mjs';
 import { isAttachmentName, maxPrivateFileBytes } from './private-file-store.mjs';
 
 const sourceMaxAgeMs = 2 * 60_000;
@@ -115,8 +115,8 @@ export function createPersonalFileBridge({
           approved.bindingKey !== first.bindingKey) return { outcome: 'rejected' };
       const { name, sha256: expectedDigest, expiresAt, bytes: source } = approved;
       if (!isAttachmentName(name, { allowApk: eventArtifacts }) || !Number.isSafeInteger(expiresAt) ||
-          expiresAt - now() > approvalMaxAgeMs ||
           !Buffer.isBuffer(source) || source.length === 0 ||
+          expiresAt - now() > (selected ? selectedHandoffBudgetMs(source.length) : approvalMaxAgeMs) ||
           source.length > (selected ? selectedOriginalBytes : fileLimit)) return { outcome: 'rejected' };
       if (expectedAttachment !== undefined &&
           (expectedAttachment?.name !== name || expectedAttachment?.sha256 !== expectedDigest)) return { outcome: 'rejected' };

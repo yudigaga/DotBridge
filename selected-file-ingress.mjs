@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { matchesKeys } from './src/http.js';
-import { selectedOriginalBytes } from './offline/ilink/attachment-limits.mjs';
+import { selectedOriginalBytes, selectedHandoffBudgetMs, selectedStageIpcTimeoutMs } from './offline/ilink/attachment-limits.mjs';
 
 const scopeKeys = ['eventId', 'fileId', 'versionId', 'bindingKey', 'grantId', 'subscriptionId'];
 const permitKeys = [...scopeKeys, 'byteCount', 'sha256', 'expiresAt'];
@@ -24,10 +24,10 @@ export function createSelectedFileIngress({
       Number.isSafeInteger(permit.byteCount) && permit.byteCount > 0 && permit.byteCount <= selectedOriginalBytes &&
       typeof permit.sha256 === 'string' && /^[a-f0-9]{64}$(?![\s\S])/u.test(permit.sha256) &&
       permit.versionId === 'sha256-' + permit.sha256 && Number.isSafeInteger(permit.expiresAt) &&
-      permit.expiresAt > at && permit.expiresAt - at <= 10 * 60_000;
+      permit.expiresAt > at && permit.expiresAt - at <= selectedHandoffBudgetMs(permit.byteCount);
   }
   return async request => {
-    if (signal?.aborted || request?.method !== 'POST' ||
+    if (signal?.aborted || request?.signal?.aborted || request?.method !== 'POST' ||
         request.headers?.get('content-type') !== 'application/octet-stream' || !request.body ||
         (request.headers.has('content-encoding') && request.headers.get('content-encoding') !== 'identity')) {
       return response(404, DENIED);
@@ -46,12 +46,12 @@ export function createSelectedFileIngress({
     if (advertised !== null && advertised !== String(permit.byteCount)) return response(422, 'original_mismatch');
     if (active) return response(409, 'in_progress');
     active = true;
-    const timeout = AbortSignal.timeout(Math.max(1, Math.min(120_000, permit.expiresAt - now())));
+    const timeout = AbortSignal.timeout(Math.max(1, Math.min(selectedStageIpcTimeoutMs, permit.expiresAt - now())));
     const life = AbortSignal.any([timeout, request.signal, ...(signal ? [signal] : [])]);
-    const bounded = Buffer.alloc(permit.byteCount);
-    let reader, staged, accepted = false;
+    let bounded, reader, staged, accepted = false;
     const onAbort = () => { void reader?.cancel().catch(() => {}); };
     try {
+      bounded = Buffer.alloc(permit.byteCount);
       reader = request.body.getReader();
       life.addEventListener('abort', onAbort, { once: true });
       let read = 0;
@@ -84,7 +84,7 @@ export function createSelectedFileIngress({
     } finally {
       life.removeEventListener('abort', onAbort);
       void reader?.cancel().catch(() => {});
-      bounded.fill(0);
+      bounded?.fill(0);
       if (staged && !accepted) { try { await discardOriginal(staged); } catch {} }
       active = false;
     }

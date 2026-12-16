@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { isUuid, matchesKeys } from './src/http.js';
-import { selectedOriginalBytes } from './offline/ilink/attachment-limits.mjs';
+import { selectedOriginalBytes, selectedHandoffBudgetMs } from './offline/ilink/attachment-limits.mjs';
 import { isAttachmentName } from './offline/ilink/private-file-store.mjs';
 
 const selectionKeys = ['eventId', 'fileId', 'versionId', 'bindingKey', 'grantId', 'subscriptionId'];
@@ -44,7 +44,7 @@ export function createPickedFileHandoff({ enabled = false, readApprovedIntent, n
       isAttachmentName(found.name, { allowApk: true }) && hex(found.sha256) &&
       found.versionId === 'sha256-' + found.sha256 && Number.isSafeInteger(found.byteCount) &&
       found.byteCount > 0 && found.byteCount <= selectedOriginalBytes && Number.isSafeInteger(found.expiresAt) &&
-      found.expiresAt > at && found.expiresAt - at <= 10 * 60_000 ? Object.freeze({ ...found }) : null;
+      found.expiresAt > at && found.expiresAt - at <= selectedHandoffBudgetMs(found.byteCount) ? Object.freeze({ ...found }) : null;
   }
   const guarded = fn => async (...args) => { try { return await fn(...args); } catch { return null; } };
   return Object.freeze({

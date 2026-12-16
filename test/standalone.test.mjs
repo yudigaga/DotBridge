@@ -478,7 +478,8 @@ test('the signed owner event preserves project requests and keeps native quotati
   await expectEvent(taggedAndQuoted, '#示例 按这句继续核对', replyQuote);
   const unavailableQuote = await accept(inbound('92129', '#示例 核对正文', '92199'));
   await expectEvent(unavailableQuote, '#示例 核对正文');
-  assert.equal((await post(inbound('92130', '请总结这句', '92199'))).status, 409);
+  const fallback = await accept(inbound('92130', '请总结这句', '92199'));
+  await expectEvent(fallback, '请总结这句');
   assert.equal((await controls('manual')).status, 200);
   await delay(15);
   assert.equal((await post(inbound('92113', '#示例 查进度'))).status, 409);
@@ -488,5 +489,5 @@ test('the signed owner event preserves project requests and keeps native quotati
   await expectEvent(bridgePrefix, '#示例 查进度');
   assert.equal((await controls('off')).status, 200);
   assert.equal((await post(inbound('92115', '点桥：#示例 查进度'))).status, 409);
-  assert.equal(received.size, 6);
+  assert.equal(received.size, 7);
 });

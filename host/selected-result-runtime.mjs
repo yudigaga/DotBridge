@@ -1,6 +1,6 @@
 import { createSeoulSelectedFileApi, createSeoulSelectedFileContext, createSeoulSelectedFileSubmit } from '../selected-file-ipc.mjs';
 import { openOwnerAttachmentUpload } from './owner-attachment-upload.mjs';
-import { attachmentChunkBytes } from '../offline/ilink/attachment-limits.mjs';
+import { attachmentChunkBytes, selectedLargeStageThresholdBytes } from '../offline/ilink/attachment-limits.mjs';
 import { createPinnedArchiveVerifier } from '../offline/ilink/verify-archive.mjs';
 
 export const selectedFileStage = '/personal/attachments/stage-selected';
@@ -13,10 +13,12 @@ export function loadSelectedResultAuthority(environment, { role, bindingKey, sig
       (role === 'api' && !submitEnabled && !stageDigest)) throw new Error('selected_stage_scope_required');
   let verification;
   if (role === 'peer' && submitEnabled && environment.DOTBRIDGE_SELECTED_APK_CERT_SHA256) {
+    const additionalSignerSha256s = environment.DOTBRIDGE_SELECTED_APK_ADDITIONAL_CERT_SHA256S?.split(',') ?? [];
     verification = Object.freeze({ java: environment.DOTBRIDGE_SELECTED_APK_JAVA,
       apksignerJar: environment.DOTBRIDGE_SELECTED_APK_VERIFIER,
       spoolRoot: environment.DOTBRIDGE_ATTACHMENT_GRAY_DIR,
-      expectedSignerSha256: environment.DOTBRIDGE_SELECTED_APK_CERT_SHA256 });
+      expectedSignerSha256: environment.DOTBRIDGE_SELECTED_APK_CERT_SHA256,
+      additionalSignerSha256s, allowV3: true });
     createPinnedArchiveVerifier(verification);
   }
   const authority = openOwnerAttachmentUpload({ role, directory: environment.DOTBRIDGE_ATTACHMENT_GRAY_DIR, bindingKey, signal });
@@ -46,6 +48,7 @@ export function createSelectedResultApi({ authority, directory, bindingKey, load
   const submit = authority.submitEnabled === true && createSubmit({ enabled: true, directory, signal });
   const hasContext = submit && createContext({ enabled: true, directory, signal });
   let pending;
+  let finalizing = false;
   const reject = () => ({ outcome: 'rejected' });
   function clearPending() {
     if (!pending) return;
@@ -55,7 +58,10 @@ export function createSelectedResultApi({ authority, directory, bindingKey, load
   }
   signal?.addEventListener('abort', clearPending, { once: true });
 
-  async function finishStage(request, permit, check) {
+  async function finishStage(request, uploadPermit, check) {
+    // The Peer handoff has a shorter ceiling than large MCP staging.
+    const permit = authority.preparePeerHandoff(uploadPermit);
+    if (!permit) return result(404, 'not_available');
     staging.set(request, { permit, check });
     try {
       const completed = await ingress(request);
@@ -71,11 +77,11 @@ export function createSelectedResultApi({ authority, directory, bindingKey, load
   }
 
   async function uploadChunk({ eventId, grantId, offset, chunkBase64, uploadToken }, check) {
-    if (signal?.aborted || !Number.isSafeInteger(offset) || offset < 0 ||
+    if (signal?.aborted || finalizing || !Number.isSafeInteger(offset) || offset < 0 ||
         typeof chunkBase64 !== 'string' || !chunkBase64.length || chunkBase64.length > 4 * Math.ceil(attachmentChunkBytes / 3) ||
         typeof uploadToken !== 'string' || !/^dbu_[A-Za-z0-9_-]{43}$(?![\s\S])/u.test(uploadToken)) return reject();
     const permit = authority.readForUpload({ headers: new Headers({ authorization: 'Bearer ' + uploadToken }) });
-    if (!permit || permit.eventId !== eventId || permit.grantId !== grantId || !await live(permit, check)) return reject();
+    if (!permit || permit.eventId !== eventId || permit.grantId !== grantId || !await live(permit, check) || finalizing) return reject();
     const chunk = Buffer.from(chunkBase64, 'base64');
     try {
       const nextOffset = offset + chunk.length;
@@ -91,12 +97,25 @@ export function createSelectedResultApi({ authority, directory, bindingKey, load
       chunk.copy(pending.bytes, offset);
       pending.offset = nextOffset;
       if (nextOffset < permit.byteCount) return { outcome: 'receiving', nextOffset };
-      const request = new Request('http://localhost' + selectedFileStage, { method: 'POST', body: pending.bytes, signal,
-        headers: { 'content-type': 'application/octet-stream', 'content-length': String(permit.byteCount) } });
-      clearPending();
-      const response = await finishStage(request, permit, check);
-      if (response.status === 202) return { outcome: 'staged_not_sent', nextOffset };
-      return response.status < 500 ? reject() : { outcome: 'unknown' };
+      const bytes = pending.bytes;
+      const large = permit.byteCount > selectedLargeStageThresholdBytes;
+      if (large) finalizing = true;
+      try {
+        // Do not make Request's full-buffer copy for a large original.
+        const body = large ? new ReadableStream({ start(controller) { controller.enqueue(bytes); controller.close(); } }) : bytes;
+        const request = new Request('http://localhost' + selectedFileStage, { method: 'POST', body, signal,
+          ...(large && { duplex: 'half' }),
+          headers: { 'content-type': 'application/octet-stream', 'content-length': String(permit.byteCount) } });
+        if (!large) clearPending();
+        const response = await finishStage(request, permit, check);
+        if (response.status === 202) return { outcome: 'staged_not_sent', nextOffset };
+        return response.status < 500 ? reject() : { outcome: 'unknown' };
+      } finally {
+        if (large) {
+          clearPending();
+          finalizing = false;
+        }
+      }
     } finally { chunk.fill(0); }
   }
   return Object.freeze({

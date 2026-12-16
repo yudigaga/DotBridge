@@ -14,7 +14,7 @@ const idPattern = /^[A-Za-z0-9_.:-]{1,128}$(?![\s\S])/u;
 const bindingPattern = /^[0-9a-f]{64}$/u;
 const reservedName = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu;
 const privateName = /(?:^|[. _-])(?:\.?(?:env|netrc)|id[_-](?:rsa|ecdsa|ed25519)|private[ _-]?keys?|api[ _-]?keys?|signing[ _-]?keys?|credentials?|secrets?|access[ _-]?tokens?|refresh[ _-]?tokens?|bot[ _-]?tokens?|tokens?|passwords?)(?:[. _-]|$)/iu;
-const privateText = /-----BEGIN [A-Z0-9 ]*(?:PRIVATE KEY|KEY BLOCK)-----|(?:^|[\s{"'])["']?(?:access[_-]?token|refresh[_-]?token|bot[_-]?token|api[_-]?key|client[_-]?secret|password)["']?\s*[:=]\s*["']?\S/iu;
+const privateText = /-----BEGIN [A-Z0-9 ]*(?:PRIVATE KEY|KEY BLOCK)-----|(?:^|[\s\x00{"'])["']?(?:access[_-]?token|refresh[_-]?token|bot[_-]?token|api[_-]?key|client[_-]?secret|password)["']?\s*[:=]\s*(?!["']?\x00)["']?\S/iu;
 const signedLink = /https?:\/\/[^\s"'<>]{1,4096}[?&](?:x-amz-signature|x-goog-signature|signature|sig|token|access_token)=[^\s&"'<>]+/iu;
 const signedQuery = /[?&](?:x-amz-signature|x-goog-signature|signature|sig|token|access_token)=/iu;
 const blockedPathCharacters = /[/\\\p{C}\p{Zl}\p{Zp}:*?"<>|]/u;
