@@ -1,5 +1,5 @@
 import { resolve } from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, createPrivateKey } from 'node:crypto';
 import { readBuildDeliveryConfig, readPinnedBuildPublicKey } from './build-delivery-config.mjs';
 import { credential } from './config.mjs';
 import { createStandalone } from './server.mjs';
@@ -8,6 +8,23 @@ import { openQrCredentialStore } from '../offline/ilink/credential-store.js';
 import { ownerAttachmentBindingKey } from '../offline/ilink/personal-file-bridge.mjs';
 import { ownerPeerBinding } from '../wechat/scope.js';
 import { createSelectedResultApi, loadSelectedResultAuthority } from '../host/selected-result-runtime.mjs';
+import { matchesKeys } from '../src/http.js';
+
+function inboundHandoffOptions(env, reader, qrStore, paired, allowBusiness) {
+  const enabled = env.DOTBRIDGE_INBOUND_HANDOFF_TICKET;
+  if (enabled === undefined || enabled === '0') return undefined;
+  if (enabled !== '1' || !allowBusiness || env.DOTBRIDGE_OWNER_PROBE !== undefined || env.DOTBRIDGE_ATTACHMENT_HANDOFF !== '1') {
+    throw new Error('inbound_handoff_ticket_configuration_invalid');
+  }
+  const config = JSON.parse(reader('inbound-handoff-ticket-config', 4096));
+  const bindingKey = ownerAttachmentBindingKey(paired);
+  if (!bindingKey || !matchesKeys(config, ['projectLabel', 'hostId', 'projectId', 'threadId', 'pageId', 'bindingKey']) ||
+      config.bindingKey !== bindingKey) throw new Error('inbound_handoff_ticket_configuration_invalid');
+  const { projectLabel, hostId, projectId, threadId, pageId } = config;
+  return { projectLabel, hostId, projectId, threadId, pageId,
+    privateKey: createPrivateKey(reader('inbound-handoff-signing-key', 4096)),
+    bindingActive: async () => ownerAttachmentBindingKey(await qrStore.load()) === bindingKey };
+}
 
 function buildDeliveryOptions(env, reader, bindingKey, allowBusiness) {
   const enabled = env.DOTBRIDGE_BUILD_DELIVERY;
@@ -54,6 +71,7 @@ async function main(env) {
     return current === eventBindingKey ? current : null;
   } : undefined;
   const buildFileDelivery = buildDeliveryOptions(env, reader, eventBindingKey, allowBusiness);
+  const inboundHandoffTicket = inboundHandoffOptions(env, reader, qrStore, paired, allowBusiness);
   const selectedLifetime = new AbortController();
   let selectedResultDelivery;
   if (allowBusiness && env.DOTBRIDGE_OWNER_PROBE === undefined && eventBindingKey) {
@@ -94,6 +112,8 @@ async function main(env) {
     proactiveBindingFingerprint,
     ownerProbe: env.DOTBRIDGE_OWNER_PROBE,
     privateAttachmentChannel: gray?.channel,
+    enableAttachmentHandoff: env.DOTBRIDGE_ATTACHMENT_HANDOFF === '1',
+    inboundHandoffTicket,
     selectedResultDelivery,
     buildFileDelivery,
     isHttpsReady: () => accepting,

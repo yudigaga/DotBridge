@@ -229,7 +229,7 @@ function crypt(create, bytes, key) {
   return Buffer.concat([cipher.update(bytes), cipher.final()]);
 }
 
-function cdnUrl(route, full, query, filekey, { canonicalFileQuery = false } = {}) {
+function cdnUrl(route, full, query, filekey, { canonicalFileQuery = false, allowOwnerImageQuery = false } = {}) {
   const upload = route === 'upload';
   const prefix = cdn + '/' + route;
   if (upload && typeof full === 'string' && full.length <= 8192) full = full.trim() || undefined;
@@ -267,7 +267,8 @@ function cdnUrl(route, full, query, filekey, { canonicalFileQuery = false } = {}
     if (keys.some(key => key !== queryKey)) {
       // The matching standalone FILE locator is sufficient to construct the fixed CDN request.
       if (canonicalFileQuery && opaque(query)) return cdnUrl('download', undefined, query);
-      fail('attachment_url_rejected', 'download_cdn_query_extra');
+      if (!allowOwnerImageQuery) fail('attachment_url_rejected', 'download_cdn_query_extra');
+      if (url.href !== full) fail('attachment_url_rejected', 'download_cdn_full_url_invalid');
     }
     return url;
   }
@@ -287,7 +288,21 @@ function cdnUrl(route, full, query, filekey, { canonicalFileQuery = false } = {}
   return url;
 }
 
-function incoming(item, expectedFileBytes, allowMissingImageSize, fileLimit) {
+function reportOwnerImageMetadata(payload, report) {
+  if (typeof report !== 'function') return;
+  if (!isRecord(payload?.media)) report('image_media_shape_invalid');
+  const scheme = payload?.media?.encrypt_type;
+  if (scheme !== undefined && typeof scheme !== 'number') report('image_encrypt_type_not_numeric');
+  if (typeof scheme === 'number' && scheme !== 0 && scheme !== 1) report('image_encrypt_type_unsupported');
+  const hint = payload?.mid_size;
+  if (hint === undefined) return;
+  if (!Number.isSafeInteger(hint)) report('image_size_hint_not_integer');
+  else if (hint < 0 || hint > paddedSize(MAX_NATIVE_FILE_BYTES)) report('image_size_hint_out_of_range');
+  else if (hint === 0) report('image_size_hint_zero');
+  else if (hint % 16 !== 0) report('image_size_hint_unaligned');
+}
+
+function incoming(item, expectedFileBytes, allowMissingImageSize, fileLimit, ownerNativeImage) {
   if (!isRecord(item) || item.ref_msg != null || item.is_completed === false ||
       (item.type !== 4 && item.type !== 2)) fail('attachment_metadata_invalid');
   const file = item.type === 4;
@@ -311,6 +326,11 @@ function incoming(item, expectedFileBytes, allowMissingImageSize, fileLimit) {
     if (!Number.isSafeInteger(size) || size < 1) fail('attachment_metadata_invalid');
     if (size > fileLimit) fail('attachment_too_large');
     cipherSize = paddedSize(size);
+  } else if (ownerNativeImage === true) {
+    // The inbound reference's middle-image size does not frame the original CDN response.
+    const hint = payload.mid_size;
+    if (hint !== undefined && (!Number.isSafeInteger(hint) || hint < 0)) fail('attachment_metadata_invalid');
+    if (hint > paddedSize(MAX_NATIVE_FILE_BYTES)) fail('attachment_too_large');
   } else if (Object.hasOwn(payload, 'mid_size') || allowMissingImageSize !== true) {
     cipherSize = payload.mid_size;
     if (!Number.isSafeInteger(cipherSize) || cipherSize < 16 || cipherSize % 16 !== 0) {
@@ -335,7 +355,7 @@ function incoming(item, expectedFileBytes, allowMissingImageSize, fileLimit) {
   const downloadQuery = file && query === '' ? undefined : query;
   return { key, size, cipherSize, limit: file ? fileLimit : MAX_NATIVE_FILE_BYTES,
     expectedMd5: file ? payload.md5?.toLowerCase() : undefined,
-    url: cdnUrl('download', downloadUrl, downloadQuery, undefined, { canonicalFileQuery: file }) };
+    url: cdnUrl('download', downloadUrl, downloadQuery, undefined, { canonicalFileQuery: file, allowOwnerImageQuery: !file && ownerNativeImage === true }) };
 }
 
 function discard(response) {
@@ -402,11 +422,16 @@ export function createIlinkFileTransport({ request, eventArtifacts = false, sele
     return response;
   }
 
-  async function download(item, { signal, expectedFileBytes, allowMissingImageSize } = {}) {
+  async function download(item, { signal, expectedFileBytes, allowMissingImageSize, ownerNativeImage,
+    reportImageMetadata } = {}) {
     let deadline;
     let bounded;
     try {
-      const { url, key, size, cipherSize, limit, expectedMd5 } = incoming(item, expectedFileBytes, allowMissingImageSize, fileLimit);
+      if (ownerNativeImage === true && item?.type === 2 && !signal?.aborted) {
+        reportOwnerImageMetadata(item.image_item, reportImageMetadata);
+      }
+      const { url, key, size, cipherSize, limit, expectedMd5 } = incoming(item, expectedFileBytes,
+        allowMissingImageSize, fileLimit, ownerNativeImage);
       deadline = AbortSignal.timeout(15_000);
       bounded = signal ? AbortSignal.any([signal, deadline]) : deadline;
       const response = await exactRequest(url, { method: 'GET', signal: bounded });

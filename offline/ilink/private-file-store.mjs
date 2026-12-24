@@ -4,6 +4,9 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { eventArtifactBytes, inlineAttachmentBytes, selectedOriginalBytes } from './attachment-limits.mjs';
 
+import { commonAttachmentType } from './attachment-types.mjs';
+import { decodeAttachmentText, matchesAttachmentContent } from './attachment-content.mjs';
+
 export const maxPrivateFileBytes = inlineAttachmentBytes;
 const totalPayloadLimit = 32 * 1024 * 1024;
 const receiptLimit = 32_768;
@@ -44,10 +47,16 @@ export function isAttachmentName(name, { allowApk = false } = {}) {
     (extensions.has(extensionOf(name)) || allowApk === true && extensionOf(name) === '.apk');
 }
 
-function validFile(name, bytes, allowApk) {
-  if (!isAttachmentName(name, { allowApk })) return false;
-  const visible = bytes.toString('latin1');
-  if (privateText.test(visible) || (signedQuery.test(visible) && signedLink.test(visible))) return false;
+function validFile(name, bytes, allowApk, ownerFile = false) {
+  const commonType = ownerFile ? commonAttachmentType(name) : null;
+  if (ownerFile ? !commonType : !isAttachmentName(name, { allowApk })) return false;
+  const containsPrivateMaterial = text => privateText.test(text) || (signedQuery.test(text) && signedLink.test(text));
+  if (containsPrivateMaterial(bytes.toString('latin1'))) return false;
+  if (commonType) {
+    const decoded = decodeAttachmentText(commonType, bytes);
+    return decoded === undefined ? matchesAttachmentContent(commonType, bytes) :
+      decoded !== null && !containsPrivateMaterial(decoded);
+  }
   switch (extensionOf(name)) {
     case '.jpg':
     case '.jpeg':
@@ -138,6 +147,13 @@ export function openPrivateFileStore(directory, { now = Date.now, eventArtifacts
       WHERE id_digest = ? AND binding_key = ? AND payload IS NOT NULL
         AND created_at <= ? AND expires_at > ?
     `);
+    const activeMetadata = db.prepare(`
+      SELECT name, sha256, byte_count AS byteCount, expires_at AS expiresAt
+      FROM files
+      WHERE id_digest = ? AND binding_key = ? AND length(payload) = byte_count
+        AND byte_count > 0 AND byte_count <= ${byteLimit}
+        AND created_at <= ? AND expires_at > ?
+    `);
     const clear = db.prepare(`
       UPDATE files SET name = NULL, sha256 = NULL, payload = NULL, byte_count = 0
       WHERE id_digest = ? AND binding_key = ? AND payload IS NOT NULL
@@ -169,13 +185,13 @@ export function openPrivateFileStore(directory, { now = Date.now, eventArtifacts
       }
     }
 
-    function read(digest, bindingKey, id, at) {
+    function read(digest, bindingKey, id, at, ownerFile = false) {
       const row = active.get(digest, bindingKey, at, at);
       if (!row) return null;
       if (row.payload === null) throw new Error('Private attachment integrity check failed');
       const bytes = Buffer.from(row.payload);
       if (bytes.length !== row.byteCount || bytes.length > byteLimit || sha256(bytes) !== row.sha256 ||
-          !validFile(row.name, bytes, eventArtifacts === true)) throw new Error('Private attachment integrity check failed');
+          !validFile(row.name, bytes, eventArtifacts === true, ownerFile)) throw new Error('Private attachment integrity check failed');
       return { id, name: row.name, sha256: row.sha256, byteCount: row.byteCount, bytes };
     }
 
@@ -276,12 +292,12 @@ export function openPrivateFileStore(directory, { now = Date.now, eventArtifacts
     transaction(() => {});
     return {
       openOriginalInbox,
-      park({ bindingKey, direction, id, name, bytes, directImage = false } = {}) {
+      park({ bindingKey, direction, id, name, bytes, directImage = false, ownerFile = false } = {}) {
         if (!validReference(bindingKey, direction, id) || !(bytes instanceof Uint8Array) ||
             bytes.byteLength === 0 || bytes.byteLength > byteLimit) return null;
         if (directImage && (direction !== 'inbound' || !directImageNames.includes(name))) return null;
         const payload = Buffer.from(bytes);
-        if (!validFile(name, payload, eventArtifacts === true && direction === 'outbound')) return null;
+        if (!validFile(name, payload, eventArtifacts === true && direction === 'outbound', ownerFile && direction === 'inbound')) return null;
         const digest = reference(direction, id);
         const hash = sha256(payload);
         return transaction((at) => {
@@ -314,9 +330,15 @@ export function openPrivateFileStore(directory, { now = Date.now, eventArtifacts
           return { id, name, sha256: hash, byteCount: bytes.length, bytes };
         });
       },
-      peek({ bindingKey, direction, id } = {}) {
+      peek({ bindingKey, direction, id, ownerFile = false } = {}) {
         if (!validReference(bindingKey, direction, id)) return null;
-        return transaction((at) => read(reference(direction, id), bindingKey, id, at));
+        return transaction((at) => read(reference(direction, id), bindingKey, id, at, ownerFile && direction === 'inbound'));
+      },
+      peekMetadata({ bindingKey, direction, id } = {}) {
+        const at = now();
+        if (!validReference(bindingKey, direction, id) || !Number.isSafeInteger(at) || at <= 0) return null;
+        const row = activeMetadata.get(reference(direction, id), bindingKey, at, at);
+        return row ? { ...row } : null;
       },
       consumeOutbound({ bindingKey, id } = {}) {
         if (!validReference(bindingKey, 'outbound', id)) return null;

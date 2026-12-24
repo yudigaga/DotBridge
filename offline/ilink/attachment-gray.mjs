@@ -8,7 +8,9 @@ import { attachmentChunkBytes, eventArtifactBytes, inlineAttachmentBytes } from 
 import { readTool } from './dot-private-attachments.mjs';
 import { attachmentDownloadOutcome, createIlinkFileTransport } from './file-transport.mjs';
 import { createPersonalFileBridge, ownerAttachmentBindingKey } from './personal-file-bridge.mjs';
+import { commonAttachmentType, commonAttachmentMimeTypes } from './attachment-types.mjs';
 import { isAttachmentName, openPrivateFileStore } from './private-file-store.mjs';
+import { isNativeMessageId } from './send-result.js';
 
 const windowFields = ['startsAt', 'expiresAt', 'subscriptionId', 'bindingKey'];
 const windowOptions = ['directImage', 'documentFiles'];
@@ -36,10 +38,10 @@ const documentMimeTypes = new Map([
   ['.docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
 ]);
 
-const ownerMimeTypes = new Map([...documentMimeTypes, ['.png', 'image/png'], ['.jpg', 'image/jpeg'], ['.jpeg', 'image/jpeg']]);
 
 function documentMimeType(name, ownerFiles) {
-  const types = ownerFiles ? ownerMimeTypes : documentMimeTypes;
+  if (ownerFiles) return commonAttachmentType(name)?.mimeType;
+  const types = documentMimeTypes;
   return isAttachmentName(name) ? types.get(name.slice(name.lastIndexOf('.')).toLowerCase()) : undefined;
 }
 
@@ -179,9 +181,10 @@ export function openAttachmentGray({ directory, loadBinding, now = Date.now } = 
     return current.window;
   }
 
-  function staged(window, attachmentId) {
+  function staged(window, attachmentId, metadataOnly = false) {
     if (!isUuid(attachmentId) || attachmentId.length !== 36 || !sameWindow(window, marker())) return null;
-    const file = store.peek({ id: attachmentId, direction: 'inbound', bindingKey: windowKey(window) });
+    const selection = { id: attachmentId, direction: 'inbound', bindingKey: windowKey(window), ownerFile: window.ownerFiles === true };
+    const file = metadataOnly ? store.peekMetadata(selection) : store.peek(selection);
     if (!file || !sameWindow(window, marker())) return null;
     if (window.ownerFiles) {
       const mimeType = documentMimeType(file.name, true);
@@ -203,7 +206,7 @@ export function openAttachmentGray({ directory, loadBinding, now = Date.now } = 
     return staged(window, args.attachmentId);
   }
 
-  function createIntake({ request, publish, emit, pairingKey } = {}) {
+  function createIntake({ request, publish, emit, pairingKey, classifyAttachment = false } = {}) {
     if (typeof request !== 'function' || typeof publish !== 'function') throw new Error('Private attachment intake unavailable');
     const transport = createIlinkFileTransport({ request, eventArtifacts: true });
     const diagnosticsEnabled = typeof emit === 'function' && bindingKeyValid(pairingKey);
@@ -237,17 +240,20 @@ export function openAttachmentGray({ directory, loadBinding, now = Date.now } = 
     return {
       observe(outcome) { if (observedOutcomes.has(outcome)) report(outcome); },
       async receive(message, context) {
+        const reportIngress = outcome => context?.ingressDiagnostic?.('attachment', outcome);
         const current = await snapshot();
         const { fixture, directImage, document, failure } = selectAttachment(message, current?.window);
         const originalId = sourceId(message);
         if ((!fixture && !directImage && !document) || !originalId || context?.signal?.aborted) {
           if (diagnosticsEnabled) reportForSource(failure ?? 'source_rejected', current, message, context);
+          reportIngress(failure ?? 'source_rejected');
           return rejected();
         }
         const occurredAt = message.create_time_ms;
         if (!current || !Number.isSafeInteger(occurredAt) || occurredAt < current.window.startsAt ||
             context?.pairingId !== current.pairing.pairingId) {
           reportForSource('source_rejected', current, message, context);
+          reportIngress('source_rejected');
           return rejected();
         }
         const { window } = current;
@@ -257,7 +263,10 @@ export function openAttachmentGray({ directory, loadBinding, now = Date.now } = 
           const fresh = await snapshot();
           return sameWindow(window, fresh?.window) && !context.signal?.aborted ? fresh.pairing : null;
         }
-        const reportSource = (outcome) => reportForSource(outcome, current, message, context);
+        const reportSource = outcome => {
+          reportForSource(outcome, current, message, context);
+          reportIngress(outcome);
+        };
         if (directImage && window.directImage !== true) {
           reportSource('image_requires_file');
           return rejected();
@@ -273,7 +282,7 @@ export function openAttachmentGray({ directory, loadBinding, now = Date.now } = 
         let stageFailure;
         try {
           const privateRef = { id: attachmentId, bindingKey: windowKey(window), direction: 'inbound' };
-          const bridge = createPersonalFileBridge({ now, eventArtifacts: Boolean(document),
+          const bridge = createPersonalFileBridge({ now, eventArtifacts: Boolean(document), ownerFiles: window.ownerFiles === true,
             transport: {
               async download(item, options) {
                 if (directImage && !window.ownerFiles && store.hasDirectImage({ bindingKey: privateRef.bindingKey })) {
@@ -281,8 +290,13 @@ export function openAttachmentGray({ directory, loadBinding, now = Date.now } = 
                   return null;
                 }
                 try {
-                  const sizePolicy = directImage ? { allowMissingImageSize: true } : { expectedFileBytes: (fixture ?? document).byteCount };
+                  const sizePolicy = directImage ? {
+                    allowMissingImageSize: true,
+                    ...(window.ownerFiles && { ownerNativeImage: true, reportImageMetadata: reportIngress }),
+                  } : { expectedFileBytes: (fixture ?? document).byteCount };
+                  reportIngress('download_started');
                   const bytes = await transport.download(item, { ...options, ...sizePolicy });
+                  reportIngress('download_complete');
                   downloaded = true;
                   return bytes;
                 } catch (error) {
@@ -297,8 +311,8 @@ export function openAttachmentGray({ directory, loadBinding, now = Date.now } = 
               park: ({ name, bytes }) => {
                 if (!sameWindow(window, marker()) || context?.signal?.aborted) return null;
                 if (directImage) {
-                  if (!directImages.has(name)) return null;
-                  const parked = store.park({ ...privateRef, name, bytes, directImage: !window.ownerFiles });
+                  if (window.ownerFiles ? commonAttachmentType(name)?.kind !== 'image' : !directImages.has(name)) return null;
+                  const parked = store.park({ ...privateRef, name, bytes, directImage: !window.ownerFiles, ownerFile: window.ownerFiles === true });
                   if (!parked) stageFailure = 'staging_unavailable';
                   return parked;
                 }
@@ -309,7 +323,7 @@ export function openAttachmentGray({ directory, loadBinding, now = Date.now } = 
                   stageFailure = 'digest_mismatch';
                   return null;
                 }
-                const parked = store.park({ ...privateRef, name, bytes });
+                const parked = store.park({ ...privateRef, name, bytes, ownerFile: window.ownerFiles === true });
                 if (!parked) stageFailure = 'staging_unavailable';
                 return parked;
               },
@@ -329,7 +343,11 @@ export function openAttachmentGray({ directory, loadBinding, now = Date.now } = 
             return rejected();
           }
           publishing = true;
-          const accepted = await publish({ attachmentId, occurredAt }, context?.signal) === true;
+          const notice = { attachmentId, occurredAt };
+          if (classifyAttachment) {
+            notice.attachmentKind = commonAttachmentType(received.attachment.name).kind;
+          }
+          const accepted = await publish(notice, context?.signal) === true;
           reportSource(accepted ? 'publish_accepted' : 'publish_rejected');
           return { outcome: accepted ? 'published' : 'publication_rejected' };
         } catch {
@@ -346,6 +364,15 @@ export function openAttachmentGray({ directory, loadBinding, now = Date.now } = 
     directory,
     close() { if (!closed) { closed = true; store.close(); } },
     createIntake,
+    async resolveAttachmentReference({ binding, sourceId, subscriptionId } = {}) {
+      if (!isRecord(binding) || !isNativeMessageId(sourceId) || !leaseValid(subscriptionId)) return null;
+      const current = await snapshot();
+      if (!current?.window.ownerFiles || current.window.subscriptionId !== subscriptionId ||
+          !matchesKeys(binding, Object.keys(current.binding)) ||
+          !Object.keys(current.binding).every((key) => binding[key] === current.binding[key])) return null;
+      const attachmentId = opaqueAttachmentId(current.window.bindingKey, sourceId);
+      return staged(current.window, attachmentId, true) ? attachmentId : null;
+    },
     channel: {
       tools: [{
         ...read,
@@ -363,7 +390,7 @@ export function openAttachmentGray({ directory, loadBinding, now = Date.now } = 
           properties: {
             attachmentId: { type: 'string' }, name: { type: 'string' },
             sha256: { type: 'string', pattern: '^[0-9a-f]{64}$' }, byteCount: { type: 'integer' },
-            mimeType: { type: 'string', enum: [...directImages.values(), ...documentMimeTypes.values()] },
+            mimeType: { type: 'string', enum: commonAttachmentMimeTypes },
             offset: { type: 'integer', minimum: 0 }, nextOffset: { type: ['integer', 'null'], minimum: 1 },
           },
         },
@@ -375,6 +402,17 @@ export function openAttachmentGray({ directory, loadBinding, now = Date.now } = 
           const window = await permit(args);
           return Boolean(window && staged(window, args.attachmentId));
         } catch { return false; }
+      },
+      async describeInbound(args) {
+        try {
+          const window = await permit(args);
+          if (!window?.ownerFiles || typeof args.stillAuthorized !== 'function' ||
+              await args.stillAuthorized() !== true || !sameWindow(window, await permit(args))) return null;
+          const file = staged(window, args.attachmentId, true);
+          if (!file) return null;
+          const { name, sha256, byteCount, expiresAt } = file;
+          return { name, sha256, byteCount, expiresAt };
+        } catch { return null; }
       },
       async readAttachment(args) {
         try {

@@ -20,6 +20,7 @@ import { createPeerBuildAttestor } from './peer-build-source.mjs';
 import { loadPeerBuildDelivery } from './build-delivery-peer-runtime.mjs';
 import { openPeerPollState } from './peer-poll-state.js';
 import { peerReadiness } from './peer-readiness.js';
+import { createOwnerIngressDiagnostic, ownerIngressShape } from './peer-ingress-diagnostics.js';
 import { openPrivateFileStore } from './private-file-store.mjs';
 import { createIlinkUpdateClient } from './update-client.js';
 import { emitReplyDiagnostic } from './reply-diagnostics.js';
@@ -40,7 +41,7 @@ function fromBoundPrivatePeer(message, binding) {
 async function runPeer({
   qrBinding, personalDmConfirmed, expiresAt, signal, readControls, pauseWorker, readUpdates, workerRequest, sendText,
   pollState, readReadiness, rememberOwnerContext, receiveOwnerFile, observeAttachment, startAttachmentEgress, attestBuildSource,
-  requireBuildEgress,
+  requireBuildEgress, resolveAttachmentReference, traceAttachmentReferences, ingressDiagnostic,
   now = Date.now, pause = delay, log = () => {},
 }) {
   const startedAt = now();
@@ -95,11 +96,19 @@ async function runPeer({
       if (!live || ended()) return null;
       return attestBuildSource({ envelope, delivery, subscriptionId: live, readyAt: acceptAfter });
     } : undefined,
+    resolveAttachmentReference: service && resolveAttachmentReference ? async (reference) => {
+      const expected = subscriptionId;
+      if (!expected || ended()) return null;
+      const attachmentId = await resolveAttachmentReference({ ...reference, subscriptionId: expected });
+      if (!attachmentId || ended()) return null;
+      return await readActiveAttachmentSubscription(lifetime) === expected && !ended() ? attachmentId : null;
+    } : undefined,
     sendText(data) {
       if (service && ended()) throw new Error('subscription_closed');
       return sendText({ ...data, signal: data.signal ? AbortSignal.any([lifetime, data.signal]) : lifetime });
     },
     replyDiagnostic: log,
+    attachmentReferenceDiagnostic: service && traceAttachmentReferences ? log : undefined,
     rememberOwnerContext,
     rememberAttachmentContext: service && startAttachmentEgress
       ? (evidence) => attachmentEgress?.rememberReplyContext({ ...evidence, subscriptionId }) : undefined,
@@ -239,17 +248,32 @@ async function runPeer({
         if (ended()) return;
         // This gate lives in the one confirmed personal QR transport. An empty group field
         // supplies no authority by itself. IDs must match the verified scanner and bot.
-        if (!fromBoundPrivatePeer(message, binding)) continue;
+        if (!fromBoundPrivatePeer(message, binding)) {
+          if (ingressDiagnostic && message?.from_user_id === binding.senderId && message.to_user_id === binding.botId) {
+            const report = ingressDiagnostic.beginMedia
+              ? ingressDiagnostic.beginMedia(ownerIngressShape(message.item_list)) : ingressDiagnostic;
+            report?.('owner', 'route_rejected');
+          }
+          continue;
+        }
         const items = message.item_list;
+        const shape = ingressDiagnostic && ownerIngressShape(items);
+        const ownerReport = ingressDiagnostic?.beginMedia ? ingressDiagnostic.beginMedia(shape) : ingressDiagnostic;
+        ownerReport?.('shape', shape);
         const outsideTextShape = !Array.isArray(items) || items.length !== 1 || items[0]?.type !== 1;
         if (!Number.isSafeInteger(message.create_time_ms) || message.create_time_ms <= acceptAfter) {
           if (outsideTextShape) observeAttachment?.('envelope_time_rejected');
+          ownerReport?.('owner', 'envelope_time_rejected');
           continue;
         }
         if (receiveOwnerFile && Array.isArray(items) && items.length === 1 && [2, 4].includes(items[0]?.type)) {
           try { await receiveOwnerFile(message, { startedAt: acceptAfter, pairingId: qrBinding.pairingId,
-            readActiveSubscription: readActiveAttachmentSubscription, signal: lifetime }); }
-          catch { log({ stage: 'attachment', outcome: 'intake_unavailable' }); }
+            readActiveSubscription: readActiveAttachmentSubscription, signal: lifetime,
+            ...(ownerReport ? { ingressDiagnostic: ownerReport } : {}) }); }
+          catch {
+            ownerReport?.('attachment', 'intake_unavailable');
+            log({ stage: 'attachment', outcome: 'intake_unavailable' });
+          }
           continue;
         }
         if (outsideTextShape) observeAttachment?.('unsupported_envelope');
@@ -258,6 +282,10 @@ async function runPeer({
         accepting = true;
         try {
           const outcome = await adapter.acceptInbound(envelope);
+          if (!outsideTextShape) {
+            ownerReport?.('text', outcome.ok ? 'accepted' :
+              ignoredInbound.has(outcome.code) || outcome.code === 'intake_unavailable' ? outcome.code : 'intake_rejected');
+          }
           if (outcome.ok) {
             received = true;
             log({ stage: 'inbound', outcome: 'accepted' });
@@ -328,6 +356,7 @@ async function runPeer({
     if (!ended()) {
       if (service) acceptAfter = now();
       log({ stage: service ? 'service' : 'trial', outcome: 'ready' });
+      ingressDiagnostic?.('probe', 'ready');
       if (service && startAttachmentEgress) {
         attachmentEgress = await startAttachmentEgress({ signal: lifetime, readActiveSubscription: readActiveAttachmentSubscription });
       }
@@ -549,11 +578,15 @@ export async function runPeerCli({
     if (gray) {
       const attachmentRequest = createOneShotWorkerRequest({ origin, trustedOrigin: environment.DOTBRIDGE_PUBLIC_ORIGIN,
         adapterKey, request, allowAttachmentIntake: true });
-      fileBridge = gray.createIntake({ request, emit, pairingKey: ownerAttachmentBindingKey(qrBinding), async publish(data, signal) {
-        const response = await attachmentRequest('/personal/attachments/inbound', data, signal);
-        await response.body?.cancel();
-        return response.status === 202;
-      } });
+      fileBridge = gray.createIntake({
+        request, emit, pairingKey: ownerAttachmentBindingKey(qrBinding),
+        classifyAttachment: environment.DOTBRIDGE_ATTACHMENT_HANDOFF === '1',
+        async publish(data, signal) {
+          const response = await attachmentRequest('/personal/attachments/inbound', data, signal);
+          await response.body?.cancel();
+          return response.status === 202;
+        },
+      });
     }
     const rememberOwnerContext = service && environment.DOTBRIDGE_PEER_CONTEXT_CACHE === '1'
       ? ownerContextRecorder(() => openOwnerContext(stateParent, qrBinding, { now }))
@@ -590,11 +623,19 @@ export async function runPeerCli({
     const observeAttachment = service && typeof fileBridge?.observe === 'function'
       ? (outcome) => fileBridge.observe(outcome)
       : undefined;
+    const ingressDiagnostic = service ? createOwnerIngressDiagnostic({
+      until: environment.DOTBRIDGE_OWNER_INGRESS_DIAGNOSTIC_UNTIL_MS,
+      mediaEvents: environment.DOTBRIDGE_OWNER_INGRESS_DIAGNOSTIC_MEDIA_EVENTS, emit, now,
+    }) : undefined;
     let accountState;
     const outcome = await runPeer({
       qrBinding, personalDmConfirmed: true, expiresAt, signal, log: emit, workerRequest, readReadiness, rememberOwnerContext,
-      receiveOwnerFile, observeAttachment, startAttachmentEgress, attestBuildSource, requireBuildEgress: Boolean(buildDelivery), now, pause,
-      readUpdates: createIlinkUpdateClient({ request, timeoutMs: 45_000 }).read,
+      receiveOwnerFile, observeAttachment, startAttachmentEgress, attestBuildSource, requireBuildEgress: Boolean(buildDelivery),
+      ingressDiagnostic,
+      resolveAttachmentReference: environment.DOTBRIDGE_ATTACHMENT_HANDOFF === '1' ? gray?.resolveAttachmentReference : undefined,
+      traceAttachmentReferences: environment.DOTBRIDGE_ATTACHMENT_HANDOFF === '1',
+      now, pause,
+      readUpdates: createIlinkUpdateClient({ request, timeoutMs: 45_000, diagnostic: ingressDiagnostic }).read,
       sendText: createOneShotSender({ request }),
       readControls: controls,
       pollState: {

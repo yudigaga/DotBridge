@@ -1,5 +1,5 @@
 import { readFileSync, mkdirSync, lstatSync, realpathSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHash, KeyObject } from 'node:crypto';
 import { createServer } from 'node:https';
 import { registerHooks } from 'node:module';
 import { isAbsolute, join, resolve } from 'node:path';
@@ -13,10 +13,12 @@ import { verifyPeerBuildSource } from '../offline/ilink/peer-build-source.mjs';
 import { readPeerBuildProof } from './peer-build-notice.mjs';
 import { buildDeliveryPrefix } from './build-delivery-proof.mjs';
 import { createBuildDeliveryEndpoint, prepareBuildDelivery } from './build-delivery-endpoint.mjs';
+import { inboundHandoffTicketTtlMs, signInboundHandoffTicket } from './inbound-handoff-ticket.mjs';
+import { matchesKeys } from '../src/http.js';
 
 const workerModule = new URL('./v21-worker.mjs', import.meta.url);
 const shim = new URL('./worker-shim.mjs', import.meta.url).href;
-const expectedDigest = '77292a56e71285a87ff3d1bac43770549928827da4697f049985acbc082c6e98';
+const expectedDigest = 'e665bc1772a83716770894123c59e69530d284283bd04929a31134e624c7cdc8';
 if (createHash('sha256').update(readFileSync(workerModule)).digest('hex') !== expectedDigest) throw new Error('worker_bundle_hash_mismatch');
 const hook = registerHooks({
   resolve(specifier, context, next) {
@@ -105,8 +107,8 @@ function configurePeerBuild(policy, serialize, origin) {
 
 export async function createStandalone({
   config, directory, tls, allowBusiness = false, allowProactive = false, proactiveBindingFingerprint, ownerProbe,
-  privateAttachmentChannel, loadEventAuthorizationBinding, buildDelegation, peerBuildDelegation, buildFileDelivery,
-  enableOwnerFileIntent = false, selectedResultDelivery, diagnostic = () => {}, isHttpsReady = () => true,
+  privateAttachmentChannel, enableAttachmentHandoff = false, loadEventAuthorizationBinding, buildDelegation, peerBuildDelegation, buildFileDelivery,
+  inboundHandoffTicket, enableOwnerFileIntent = false, selectedResultDelivery, diagnostic = () => {}, isHttpsReady = () => true,
 }) {
   const env = workerConfig(config);
   const selected = allowBusiness && ownerProbe === undefined ? selectedResultDelivery : undefined;
@@ -119,6 +121,21 @@ export async function createStandalone({
   if (ownerProbe !== undefined) env.DOTBRIDGE_OWNER_PROBE = parseOwnerProbe(ownerProbe);
   if (allowBusiness && ownerProbe === undefined && privateAttachmentChannel) {
     env.DOTBRIDGE_ATTACHMENT_CHANNEL = privateAttachmentChannel;
+    if (enableAttachmentHandoff) env.DOTBRIDGE_ATTACHMENT_HANDOFF = true;
+  }
+  if (inboundHandoffTicket !== undefined) {
+    const pinned = inboundHandoffTicket;
+    if (!allowBusiness || ownerProbe !== undefined || enableAttachmentHandoff !== true ||
+        typeof privateAttachmentChannel?.describeInbound !== 'function' ||
+        !matchesKeys(pinned, ['projectLabel', 'hostId', 'projectId', 'threadId', 'pageId', 'privateKey', 'bindingActive']) ||
+        typeof pinned.projectLabel !== 'string' || !/^[^\s]+$/u.test(pinned.projectLabel) || pinned.projectLabel.length > 120 ||
+        !['hostId', 'projectId', 'threadId'].every(key => typeof pinned[key] === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/u.test(pinned[key])) ||
+        typeof pinned.pageId !== 'string' || !/^page_[a-f0-9]{32}$/u.test(pinned.pageId) ||
+        !(pinned.privateKey instanceof KeyObject) || pinned.privateKey.type !== 'private' || pinned.privateKey.asymmetricKeyType !== 'ed25519' ||
+        typeof pinned.bindingActive !== 'function') throw new Error('inbound_handoff_ticket_configuration_invalid');
+    const { projectLabel, hostId, projectId, threadId, pageId, privateKey, bindingActive } = pinned;
+    env.DOTBRIDGE_INBOUND_HANDOFF_TICKET = Object.freeze({ projectLabel, hostId, projectId, threadId, pageId,
+      bindingActive, ttlMs: inboundHandoffTicketTtlMs, sign: claims => signInboundHandoffTicket(privateKey, claims) });
   }
   if (allowBusiness && ownerProbe === undefined && typeof loadEventAuthorizationBinding === 'function') {
     env.DOTBRIDGE_EVENT_AUTHORIZATION_BINDING = loadEventAuthorizationBinding;

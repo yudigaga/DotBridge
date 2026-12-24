@@ -44,18 +44,23 @@ async function pollIo(operation, signal) {
   }
 }
 
-async function readUpdateJson(response, signal) {
+async function readUpdateJson(response, signal, setOutcome) {
   const reader = response.body.getReader();
   const decoder = new TextDecoder('utf-8', { fatal: true });
   let size = 0;
   let text = '';
   try {
     for (;;) {
+      setOutcome('transport_failed');
       const { value, done } = await pollIo(reader.read(), signal);
       signal.throwIfAborted();
+      setOutcome('json_invalid');
       if (done) return JSON.parse(text + decoder.decode(), preserveMessageId);
       size += value.byteLength;
-      if (size > responseLimit) throw unavailable();
+      if (size > responseLimit) {
+        setOutcome('body_too_large');
+        throw unavailable();
+      }
       text += decoder.decode(value, { stream: true });
     }
   } catch (error) {
@@ -66,12 +71,15 @@ async function readUpdateJson(response, signal) {
 
 // The pinned Tencent protocol authenticates this poll with the attempt's bot token.
 // It does not authenticate a specific private conversation for the caller.
-export function createIlinkUpdateClient({ request = fetch, timeoutMs = 35_000 } = {}) {
+export function createIlinkUpdateClient({ request = fetch, timeoutMs = 35_000, diagnostic } = {}) {
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 50_000) throw unavailable();
   async function read({ botToken, cursor = '', signal } = {}) {
     if (!botToken || !isOpaque(botToken, 4096) || !isOpaque(cursor, cursorLimit)) {
+      diagnostic?.('poll', 'input_invalid');
       throw new Error('updates_invalid_input');
     }
+    diagnostic?.('poll', 'started');
+    let outcome = 'transport_failed';
     const deadline = AbortSignal.timeout(timeoutMs);
     try {
       const bounded = signal ? AbortSignal.any([signal, deadline]) : deadline;
@@ -95,29 +103,44 @@ export function createIlinkUpdateClient({ request = fetch, timeoutMs = 35_000 } 
       const rejected = !response.ok || response.redirected || (response.url && response.url !== endpoint);
       if (rejected || bounded.aborted) {
         void response.body?.cancel().catch(() => {});
-        if (rejected) throw unavailable();
+        if (rejected) {
+          outcome = 'transport_rejected';
+          throw unavailable();
+        }
         bounded.throwIfAborted();
       }
-      const result = await readUpdateJson(response, bounded);
+      const result = await readUpdateJson(response, bounded, value => { outcome = value; });
       bounded.throwIfAborted();
+      outcome = 'response_invalid';
       if (!isRecord(result)) throw unavailable();
-      if (result.ret === -14 || result.errcode === -14) throw new IlinkUpdateError('account_cooldown');
+      if (result.ret === -14 || result.errcode === -14) {
+        outcome = 'account_cooldown';
+        throw new IlinkUpdateError('account_cooldown');
+      }
       if (!updateFields.some((field) => Object.hasOwn(result, field)) ||
           (result.ret !== undefined && result.ret !== 0) ||
           (result.errcode !== undefined && result.errcode !== 0) ||
           (result.get_updates_buf !== undefined && !isOpaque(result.get_updates_buf, cursorLimit))) throw unavailable();
+      outcome = 'batch_invalid';
       const messages = result.msgs === undefined ? [] : result.msgs;
       if (!Array.isArray(messages) || messages.length > messageLimit || !messages.every((message) =>
         isRecord(message) && (message.message_id === undefined || validUpdateId(message.message_id)))) throw unavailable();
+      outcome = messages.length ? 'completed' : 'empty';
       return { messages, cursor: result.get_updates_buf || cursor };
     } catch (error) {
-      if (signal?.aborted) throw unavailable();
+      if (signal?.aborted) {
+        outcome = 'cancelled';
+        throw unavailable();
+      }
       if (error instanceof IlinkUpdateError) throw error;
       if (deadline.aborted && error === deadline.reason) {
+        outcome = 'timed_out';
         return { messages: [], cursor };
       }
       // Transport and parsing errors can contain the token or message text.
       throw unavailable();
+    } finally {
+      diagnostic?.('poll', outcome);
     }
   }
 

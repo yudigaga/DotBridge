@@ -58,14 +58,67 @@ function validateDirect(event, now) {
   };
 }
 
+function attachmentReferenceShape(ref) {
+  const shape = (value) => value === undefined ? 'absent' : value === null ? 'null'
+    : Array.isArray(value) ? 'array' : isRecord(value) ? 'record' : 'scalar';
+  const declaredType = (value) => {
+    switch (value) {
+      case undefined: return 'absent';
+      case 0: return 'none';
+      case 1: return 'text';
+      case 2: return 'image';
+      case 3: return 'voice';
+      case 4: return 'file';
+      case 5: return 'video';
+      default: return Number.isInteger(value) ? 'other_integer' : 'other_value';
+    }
+  };
+  const item = isRecord(ref) ? ref.message_item : undefined;
+  return {
+    reference: shape(ref),
+    item: shape(item),
+    itemType: declaredType(isRecord(item) ? item.type : undefined),
+    partialText: isRecord(ref) && ref.partial_text !== undefined,
+    textItem: isRecord(item) && item.text_item !== undefined,
+    media: isRecord(item) ? mediaKeys.filter((key) => item[key] != null) : [],
+  };
+}
+
 function projectReference(ref) {
-  if (!isRecord(ref)) return { value: {}, sourceIds: [], unavailable: true };
+  if (!isRecord(ref)) return { value: {}, sourceIds: [], unavailable: true, attachmentIssue: 'unsupported_shape' };
   const item = ref.message_item;
-  const sourceIds = [ref.svr_id, item?.msg_id, ref.message_id, ref.msg_id].filter(validMessageId);
-  const unavailable = () => ({ value: {}, sourceIds, unavailable: true });
+  const nativeIds = [ref.svr_id, item?.msg_id, ref.message_id, ref.msg_id].filter((id) => id !== undefined);
+  const sourceIds = nativeIds.filter(validMessageId);
   const text = item?.text_item?.text;
   const { start, end, startindex, endindex, quotemd5 } = ref.partial_text ?? {};
   if ([text, start, end, quotemd5].some((value) => typeof value === 'string' && value.includes(pairingPrefix))) return null;
+  const [quotedId] = nativeIds;
+  const allowedMedia = item?.type === 2 ? 'image_item' : item?.type === 4 ? 'file_item' : null;
+  // WeChat can replace a media reference with a NONE item containing its native ID and inert metadata.
+  const idOnlyNoneItem = isRecord(item) && item.type === 0 &&
+    (ref.svr_id !== undefined || item.msg_id !== undefined) &&
+    Object.keys(item).every((key) => ['type', 'msg_id', 'create_time_ms', 'update_time_ms', 'is_completed',
+      'button_item_list', 'at_bot_username_list'].includes(key)) &&
+    [item.create_time_ms, item.update_time_ms].every((value) => value === undefined ||
+      Number.isSafeInteger(value) || typeof value === 'string' && /^[0-9]{1,20}$(?![\s\S])/u.test(value)) &&
+    (item.is_completed === undefined || typeof item.is_completed === 'boolean') &&
+    [item.button_item_list, item.at_bot_username_list].every((value) =>
+      value === undefined || Array.isArray(value) && value.length === 0);
+  const compatibleAttachmentShape =
+    ref.partial_text === undefined &&
+    (item === undefined || isRecord(item) && item.text_item === undefined &&
+      (item.type === undefined || allowedMedia || idOnlyNoneItem) && !mediaKeys.some((key) => item[key] != null && key !== allowedMedia));
+  let attachmentIssue;
+  if (!nativeIds.length) attachmentIssue = 'missing_id';
+  else if (sourceIds.length !== nativeIds.length) attachmentIssue = 'invalid_id';
+  else if (nativeIds.some((id) => id !== quotedId)) attachmentIssue = 'conflicting_ids';
+  else if (!compatibleAttachmentShape) attachmentIssue = 'unsupported_shape';
+  const attachment = {
+    attachmentMessageId: attachmentIssue ? null : quotedId,
+    attachmentIssue,
+    attachmentMedia: Boolean(allowedMedia || item?.image_item != null || item?.file_item != null),
+  };
+  const unavailable = () => ({ value: {}, sourceIds, unavailable: true, ...attachment });
   const projected = {};
   if (ref.svr_id !== undefined) {
     if (!validMessageId(ref.svr_id)) return unavailable();
@@ -86,17 +139,18 @@ function projectReference(ref) {
         ![startindex, endindex].every(Number.isSafeInteger)) return unavailable();
     projected.partial_text = { start, end, startindex, endindex, quotemd5 };
   }
-  return { value: projected, sourceIds };
+  return { value: projected, sourceIds, ...attachment };
 }
 
-function workerEnvelope({ binding, sourceId, occurredAt, text, reference }, enrollmentSourceId) {
+function workerEnvelope({ binding, sourceId, occurredAt, text, reference }, enrollmentSourceId, attachmentReference) {
   if (reference?.sourceIds.includes(enrollmentSourceId)) return null;
   return {
     kind: 'live', chatType: 'direct', ...binding,
+    ...(attachmentReference ? { attachmentReference } : {}),
     message: {
       message_id: sourceId, message_type: 1, create_time_ms: occurredAt,
       from_user_id: binding.senderId, to_user_id: binding.botId,
-      item_list: [{ type: 1, text_item: { text }, ...(reference ? { ref_msg: reference.value } : {}) }],
+      item_list: [{ type: 1, text_item: { text }, ...(reference ? { ref_msg: attachmentReference ? {} : reference.value } : {}) }],
     },
   };
 }
@@ -154,8 +208,8 @@ function fragmentAttemptId(eventId, index) {
 // A decoded QR poll or getUpdates response by itself cannot fulfill these contracts.
 export function createIlinkAdapter({
   ownerId, authenticateOwner, verifyScan, verifyDirect, credentialStore, workerRequest, sendText, replyDiagnostic,
-  rememberOwnerContext, rememberAttachmentContext, attestBuildSource,
-  verifyUnknownReplyIsolation, now = Date.now,
+  rememberOwnerContext, rememberAttachmentContext, attestBuildSource, resolveAttachmentReference,
+  attachmentReferenceDiagnostic, verifyUnknownReplyIsolation, now = Date.now,
 }) {
   let pending = null;
   let paired = false;
@@ -249,7 +303,7 @@ export function createIlinkAdapter({
         !bindingKeys.every((key) => binding[key] === saved.binding[key])) return deny('source_rejected');
     if (sourceId === saved.enrollmentSourceId || text.includes(pairingPrefix)) return deny('pairing_message');
     if (!validOpaque(contextToken, 4096)) return deny('context_unavailable');
-    const delivery = workerEnvelope(event, saved.enrollmentSourceId);
+    let delivery = workerEnvelope(event, saved.enrollmentSourceId);
     if (!delivery || Buffer.byteLength(JSON.stringify(delivery)) > 8192 ||
         containedSecret(delivery, contextToken, saved.botToken)) return deny('source_rejected');
     const expiresAt = Math.min(occurredAt, now()) + inboundMaxAgeMs;
@@ -258,7 +312,27 @@ export function createIlinkAdapter({
     if (originals.size >= maxOriginals) return deny('intake_busy');
     const entry = { expiresAt, original: null };
     originals.set(sourceId, entry);
+    const traceAttachment = peer && typeof attachmentReferenceDiagnostic === 'function' &&
+      (event.reference?.attachmentMedia ||
+        /(?:交给|转交|交到|交进|交付)/u.test(text) && /(?:附件|文件|原件|日志|压缩包)/u.test(text));
+    let attachmentOutcome = event.reference ? event.reference.attachmentIssue : 'missing_reference';
+    let apiReferenceRejected = false;
     try {
+      const quotedId = event.reference?.attachmentMessageId;
+      if (quotedId) attachmentOutcome = !resolveAttachmentReference ? 'resolver_unavailable' :
+        quotedId === sourceId ? 'self_reference' : 'staged_miss';
+      if (peer && quotedId && quotedId !== sourceId && resolveAttachmentReference) {
+        const attachmentId = await verified(resolveAttachmentReference, { binding, sourceId: quotedId });
+        if (isUuid(attachmentId) && attachmentId.length === 36) {
+          const linked = workerEnvelope(event, saved.enrollmentSourceId, attachmentId);
+          if (Buffer.byteLength(JSON.stringify(linked)) <= 8192 && !containedSecret(linked, contextToken, saved.botToken)) {
+            delivery = linked;
+            attachmentOutcome = 'linked';
+          } else {
+            attachmentOutcome = 'envelope_rejected';
+          }
+        }
+      }
       let proof;
       if (peer && attestBuildSource && text === peerBuildCommand) {
         proof = await verified(attestBuildSource, envelope, delivery);
@@ -268,6 +342,7 @@ export function createIlinkAdapter({
       const result = await readJson(response, 1024);
       if (response.status === 409 && result?.code === 'duplicate') return deny('duplicate');
       if (peer && event.reference && response.status === 409 && matchesKeys(result, ['error']) && deniedQuotes.has(result.error)) {
+        apiReferenceRejected = true;
         return deny('source_rejected');
       }
       if (peer && text === peerBuildCommand && response.status === 409 &&
@@ -308,6 +383,16 @@ export function createIlinkAdapter({
       return { ok: true, eventId: result.id };
     } catch { return deny('intake_unavailable'); }
     finally {
+      if (traceAttachment) {
+        try {
+          attachmentReferenceDiagnostic({
+            stage: 'attachment_reference', outcome: attachmentOutcome, apiReferenceRejected,
+            ...(attachmentOutcome === 'unsupported_shape' && {
+              shape: attachmentReferenceShape(envelope.message.item_list[0].ref_msg),
+            }),
+          });
+        } catch { /* Diagnostics cannot affect intake or delivery. */ }
+      }
       if (originals.get(sourceId) === entry) {
         setTimeout(() => {
           if (originals.get(sourceId) === entry) originals.delete(sourceId);

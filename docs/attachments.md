@@ -10,6 +10,16 @@ API 与唯一微信 Peer 使用同一个附件目录，环境变量为 `DOTBRIDG
 
 开启经过本人授权的原生回传时，在 API 和 Peer 上配置 `DOTBRIDGE_SELECTED_RESULT_UPLOAD=1` 与 `DOTBRIDGE_SELECTED_RESULT_SUBMIT=1`，并在 API 上配置 `DOTBRIDGE_EVENT_AUTHORIZATION=1`。先确认 MCP 的工具目录显示回执、预约、开始上传、分块和提交。只有点桥实际接收的当前本人签名事件可以授权这次回传。
 
+## 把收到的附件交给原会话
+
+在 API 和 Peer 上启用 `DOTBRIDGE_ATTACHMENT_HANDOFF=1`，并在 API 上启用 `DOTBRIDGE_INBOUND_HANDOFF_TICKET=1`。通过主机凭据提供 Ed25519 私钥 `inbound-handoff-signing-key` 和 `inbound-handoff-ticket-config`。后一项是 JSON，包含 `projectLabel`、`hostId`、`projectId`、`threadId`、`pageId` 以及由当前配对生成的 `bindingKey`。接收端配置该签名公钥和相同的目标。
+
+本人可在微信引用一份附件并发送 `#项目名 把这份附件交给原会话`，也可连续发送附件后写 `#项目名 将上边的1个日志、1份文件和2张图片交给原会话`。当指令同时指定日志和文件时，日志与压缩包按日志计数，其他文档按文件计数。图片可从相册或文件入口发送。
+
+调用方先确认当前真实签名事件，再用 `match_personal_inbound_attachment` 核对原生引用或连续附件。整组仍在等待回执时，可在返回的有效期内用同一 `eventId` 重查。用 `authorize_personal_inbound_handoff` 为匹配的原件签票，按块传送到固定私有接收端，校验长度和 SHA-256。入站交付单件最多 10 MiB，发送器以 1 MiB 分批并在确认偏移后续传。收到全部保存回执后，按原指令向固定原会话交接一次。
+
+调用方可使用 `host/owner-attachment-handoff.mjs` 的 `runOwnerAttachmentHandoff`，传入核实后的外层正文、事件 ID、固定目标和本安装的工具映射。在 Windows 专用用户下，通过私有 MCP 隧道启动 `node host/wei/wei-native-ticket-host.mjs --config <私有配置的绝对路径>`。配置包含 `privateRoot`、`receivedDirectory`、`publicKeyFile`、`publicKeySha256`、`ownerSid`、`target`（`hostId`、`projectId`、`threadId`）和 `pageId`。接收目录必须位于私有根目录内，由配置的 Windows 用户和 SYSTEM 保护。连接后先核对 `get_wechat_original_intake_status` 返回的固定路由和可续传状态。
+
 ## 发送流程
 
 1. 对当前签名事件调用 `record_personal_receipt`。回执成功后才调用 `reserve_personal_attachment_result`。

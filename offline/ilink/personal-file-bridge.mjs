@@ -5,6 +5,9 @@ import { ownerPeerBinding } from '../../wechat/scope.js';
 import { eventArtifactBytes, selectedOriginalBytes, selectedHandoffBudgetMs } from './attachment-limits.mjs';
 import { isAttachmentName, maxPrivateFileBytes } from './private-file-store.mjs';
 
+import { commonAttachmentType } from './attachment-types.mjs';
+import { ownerImageName } from './attachment-content.mjs';
+
 const sourceMaxAgeMs = 2 * 60_000;
 const contextMaxAgeMs = 24 * 60 * 60_000;
 const approvalMaxAgeMs = 10 * 60_000;
@@ -34,7 +37,7 @@ function incomingId(message) {
     BigInt(id) <= 18446744073709551615n ? id : null;
 }
 
-function eligibleInbound(message, binding, startedAt, now) {
+function eligibleInbound(message, binding, startedAt, now, ownerFiles) {
   if (!isRecord(message) || message.from_user_id !== binding.senderId || message.to_user_id !== binding.botId ||
       (message.group_id !== undefined && message.group_id !== '') || message.message_type !== 1 ||
       (message.message_state !== undefined && message.message_state !== 2) || message.delete_time_ms ||
@@ -44,7 +47,7 @@ function eligibleInbound(message, binding, startedAt, now) {
       !Array.isArray(message.item_list) || message.item_list.length !== 1) return false;
   const [item] = message.item_list;
   return isRecord(item) && item.is_completed !== false && !Object.hasOwn(item, 'ref_msg') &&
-    (item.type === 4 && isAttachmentName(item.file_item?.file_name) ||
+    (item.type === 4 && (ownerFiles ? commonAttachmentType(item.file_item?.file_name) : isAttachmentName(item.file_item?.file_name)) ||
       item.type === 2 && isRecord(item.image_item));
 }
 
@@ -65,7 +68,7 @@ function outboundContext(context, binding, now) {
 // Compose in the privileged Peer process. The approval reader is an independently
 // authorized native attachment adapter. A token from chat text is not that adapter.
 export function createPersonalFileBridge({
-  loadPairing, loadContext, readApprovedFile, store, transport, now = Date.now, eventArtifacts = false, selectedOriginals = false,
+  loadPairing, loadContext, readApprovedFile, store, transport, now = Date.now, eventArtifacts = false, selectedOriginals = false, ownerFiles = false,
 }) {
   const receiving = new Set();
   const fileLimit = eventArtifacts === true ? eventArtifactBytes : maxPrivateFileBytes;
@@ -76,7 +79,7 @@ export function createPersonalFileBridge({
     try {
       const first = paired(await loadPairing());
       if (signal?.aborted || !first || first.pairingId !== pairingId ||
-          !eligibleInbound(message, first.binding, startedAt, now())) return { outcome: 'rejected' };
+          !eligibleInbound(message, first.binding, startedAt, now(), ownerFiles)) return { outcome: 'rejected' };
       const sourceId = incomingId(message);
       if (!sourceId) return { outcome: 'rejected' };
       const expected = eventArtifacts === true ? eventAttachment : undefined;
@@ -90,8 +93,8 @@ export function createPersonalFileBridge({
       const declaredName = item.type === 4 ? item.file_item.file_name : null;
       const bytes = await transport.download(item, { signal, expectedFileBytes: expected?.byteCount });
       if (!Buffer.isBuffer(bytes) || !stillPaired(first, paired(await loadPairing())) ||
-          signal?.aborted || !eligibleInbound(message, first.binding, startedAt, now())) return { outcome: 'rejected' };
-      const name = declaredName ?? imageName(bytes);
+          signal?.aborted || !eligibleInbound(message, first.binding, startedAt, now(), ownerFiles)) return { outcome: 'rejected' };
+      const name = declaredName ?? (ownerFiles ? ownerImageName(bytes) : imageName(bytes));
       if (!name) return { outcome: 'rejected' };
       if (expected && (name !== expected.name || bytes.length !== expected.byteCount ||
           sha256(bytes) !== expected.sha256 || await stillAuthorized?.() !== true || signal?.aborted)) {

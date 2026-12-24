@@ -23,7 +23,7 @@ export async function until(read, timeoutMs = 2000) {
 
 export async function setupEventAuthorizationFixture(t, {
   enabled = true, buildDelegation, peerBuildDelegation, buildFileDelivery, openPrivateAttachmentChannel, buildDeliveryPort = 0,
-  enableOwnerFileIntent = false, selectedResultDelivery,
+  enableOwnerFileIntent = false, enableAttachmentHandoff = false, selectedResultDelivery, inboundHandoffTicket,
 } = {}) {
   const parent = await mkdtemp(join(await realpath(tmpdir()), 'dotbridge-event-authorization-'));
   const directory = join(parent, 'state');
@@ -58,6 +58,8 @@ export async function setupEventAuthorizationFixture(t, {
       loadEventAuthorizationBinding: active ? async () => currentBindingKey : undefined,
       buildDelegation, buildFileDelivery, peerBuildDelegation: executor ? { ...peerBuildDelegation, privateExecutorTls } : undefined,
       privateAttachmentChannel: openPrivateAttachmentChannel?.(pairing),
+      enableAttachmentHandoff,
+      inboundHandoffTicket,
       enableOwnerFileIntent,
       selectedResultDelivery,
     });
