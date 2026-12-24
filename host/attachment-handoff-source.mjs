@@ -42,17 +42,19 @@ export function encodeAttachmentBase64(bytes, url = false) {
   return url ? encoded.replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/u, '') : encoded;
 }
 
-export function inspectAttachmentPart(result, { attachmentId, offset }, pinned) {
+export function inspectAttachmentPart(result, { attachmentId, offset }, pinned, {
+  chunkBytes = segmentedChunkBytes, maxBytes = eventArtifactBytes,
+} = {}) {
   if (!Array.isArray(result?.content) || result.content.length !== 1) return null;
   const info = cloudHandoffPayload(result);
   if (!exact(info, [...fields, 'offset', 'nextOffset']) || info.offset !== offset ||
       info.attachmentId !== attachmentId || !Number.isSafeInteger(info.byteCount) ||
-      info.byteCount <= offset || info.byteCount > eventArtifactBytes || typeof info.mimeType !== 'string' ||
+      info.byteCount <= offset || info.byteCount > maxBytes || typeof info.mimeType !== 'string' ||
       commonAttachmentType(info.name)?.mimeType !== info.mimeType ||
       typeof info.sha256 !== 'string' || !/^[a-f0-9]{64}$(?![\s\S])/u.test(info.sha256) ||
       (pinned && !fields.every(key => info[key] === pinned[key]))) return null;
 
-  const end = Math.min(offset + segmentedChunkBytes, info.byteCount);
+  const end = Math.min(offset + chunkBytes, info.byteCount);
   const { type, resource } = result.content[0] ?? {};
   if (info.nextOffset !== (end === info.byteCount ? null : end) || type !== 'resource' ||
       !exact(resource, ['uri', 'mimeType', 'blob']) || resource.mimeType !== 'application/octet-stream' ||

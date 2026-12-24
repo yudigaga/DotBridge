@@ -9,6 +9,7 @@ const localPath = value => typeof value === 'string' && value.length <= 4096 &&
   /^(?:\/(?!\/)|[A-Za-z]:[\\/])/u.test(value) && !/\p{C}/u.test(value);
 const fileFields = ['name', 'byteCount', 'sha256'];
 const scopeFields = ['hostId', 'projectId', 'threadId', 'pageId'];
+const inboxFields = ['hostId', 'inboxId'];
 const renewalLeadMs = 8_000;
 const maxRenewals = 12;
 const maxStalledRecoveries = 2;
@@ -17,7 +18,7 @@ async function transferPayload(call, args) {
   catch { return null; }
 }
 
-function savedOriginal(response, file) {
+export function savedOriginal(response, file) {
   if (response?.outcome !== 'saved' || !localPath(response.path) ||
       !fileFields.every(key => response[key] === file[key])) return null;
   return Object.freeze({ path: response.path, name: file.name, byteCount: file.byteCount, sha256: file.sha256 });
@@ -33,7 +34,7 @@ function readyOffset(response, file, chunkBytes) {
     offset < file.byteCount && offset % chunkBytes === 0 ? offset : null;
 }
 
-function ticketFor(approval, selection, file, target, now) {
+export function ticketFor(approval, selection, file, scope, now, version) {
   const { ticket } = approval ?? {};
   if (approval?.outcome !== 'authorized' || typeof ticket !== 'string' || !ticketFormat.test(ticket) ||
       !Number.isSafeInteger(now) || now <= 0) return null;
@@ -44,7 +45,9 @@ function ticketFor(approval, selection, file, target, now) {
   const claims = JSON.parse(decodeURIComponent(Array.from(decoded, byte =>
     '%' + byte.toString(16).padStart(2, '0')).join('')));
   if (!claims || claims.eventId !== selection.eventId || claims.attachmentId !== selection.attachmentId ||
-      !scopeFields.every(key => claims[key] === target[key]) ||
+      !(version ? inboxFields : scopeFields).every(key => claims[key] === scope[key]) ||
+      (version && (claims.commandEventId !== version.commandEventId || claims.jobId !== version.jobId ||
+        claims.expiresAt > version.expiresAt)) ||
       !fileFields.every(key => claims[key] === file[key]) || !Number.isSafeInteger(claims.issuedAt) ||
       !Number.isSafeInteger(claims.expiresAt) || claims.issuedAt <= 0 ||
       claims.issuedAt > now + 2000 || claims.expiresAt <= now || claims.expiresAt <= claims.issuedAt ||

@@ -1,11 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, lstatSync, openSync, realpathSync } from 'node:fs';
+import { closeSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { eventArtifactBytes, inlineAttachmentBytes, selectedOriginalBytes } from './attachment-limits.mjs';
 
 import { commonAttachmentType } from './attachment-types.mjs';
-import { decodeAttachmentText, matchesAttachmentContent } from './attachment-content.mjs';
+import { attachmentTextDecoders, decodeAttachmentText, matchesAttachmentContent, matchesAttachmentReader } from './attachment-content.mjs';
+import { openOwnerOriginalSpool } from './owner-original-spool.mjs';
 
 export const maxPrivateFileBytes = inlineAttachmentBytes;
 const totalPayloadLimit = 32 * 1024 * 1024;
@@ -17,7 +18,8 @@ const idPattern = /^[A-Za-z0-9_.:-]{1,128}$(?![\s\S])/u;
 const bindingPattern = /^[0-9a-f]{64}$/u;
 const reservedName = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu;
 const privateName = /(?:^|[. _-])(?:\.?(?:env|netrc)|id[_-](?:rsa|ecdsa|ed25519)|private[ _-]?keys?|api[ _-]?keys?|signing[ _-]?keys?|credentials?|secrets?|access[ _-]?tokens?|refresh[ _-]?tokens?|bot[ _-]?tokens?|tokens?|passwords?)(?:[. _-]|$)/iu;
-const privateText = /-----BEGIN [A-Z0-9 ]*(?:PRIVATE KEY|KEY BLOCK)-----|(?:^|[\s\x00{"'])["']?(?:access[_-]?token|refresh[_-]?token|bot[_-]?token|api[_-]?key|client[_-]?secret|password)["']?\s*[:=]\s*(?!["']?\x00)["']?\S/iu;
+const privateKeyBlock = /-----BEGIN [A-Z0-9 ]*(?:PRIVATE KEY|KEY BLOCK)-----/iu;
+const privateAssignment = /(?:^|[\s\x00{"'])["']?(?:access[_-]?token|refresh[_-]?token|bot[_-]?token|api[_-]?key|client[_-]?secret|password)["']?\s*[:=]\s*(?!["']?\x00)["']?\S/iu;
 const signedLink = /https?:\/\/[^\s"'<>]{1,4096}[?&](?:x-amz-signature|x-goog-signature|signature|sig|token|access_token)=[^\s&"'<>]+/iu;
 const signedQuery = /[?&](?:x-amz-signature|x-goog-signature|signature|sig|token|access_token)=/iu;
 const blockedPathCharacters = /[/\\\p{C}\p{Zl}\p{Zp}:*?"<>|]/u;
@@ -50,7 +52,8 @@ export function isAttachmentName(name, { allowApk = false } = {}) {
 function validFile(name, bytes, allowApk, ownerFile = false) {
   const commonType = ownerFile ? commonAttachmentType(name) : null;
   if (ownerFile ? !commonType : !isAttachmentName(name, { allowApk })) return false;
-  const containsPrivateMaterial = text => privateText.test(text) || (signedQuery.test(text) && signedLink.test(text));
+  const containsPrivateMaterial = text => privateKeyBlock.test(text) || privateAssignment.test(text) ||
+    (signedQuery.test(text) && signedLink.test(text));
   if (containsPrivateMaterial(bytes.toString('latin1'))) return false;
   if (commonType) {
     const decoded = decodeAttachmentText(commonType, bytes);
@@ -79,6 +82,65 @@ function validFile(name, bytes, allowApk, ownerFile = false) {
     default:
       return false;
   }
+}
+
+function privateMaterialScanner() {
+  let compactTail = '';
+  let truncated = false;
+  let headerTail = '';
+  let openHeader = false;
+  return text => {
+    // Whitespace can span arbitrary chunks in an assignment. Collapse it before retaining the bounded suffix.
+    const compact = (compactTail + text).replace(/\s+/gu, ' ');
+    const header = (openHeader ? '-----BEGIN ' : '') + headerTail + text;
+    if (privateKeyBlock.test(header) || privateAssignment.test((truncated ? 'x' : '') + compact) || signedLink.test(compact)) return true;
+    truncated ||= compact.length > 8192;
+    compactTail = compact.slice(-8192);
+    // Preserve the open state of a PEM header even when its label spans multiple reads.
+    const split = Math.max(0, header.length - 32);
+    openHeader = /-----BEGIN [A-Z0-9 ]*$(?![\s\S])/iu.test(header.slice(0, split));
+    headerTail = header.slice(split);
+    return false;
+  };
+}
+
+function validateOwnerOriginalFile(fd, name, byteCount, expectedDigest) {
+  const type = commonAttachmentType(name);
+  if (!type) return false;
+  const read = (offset, length) => {
+    const bytes = Buffer.alloc(length);
+    let filled = 0;
+    while (filled < length) {
+      const count = readSync(fd, bytes, filled, length - filled, offset + filled);
+      if (!count) throw unavailable();
+      filled += count;
+    }
+    return bytes;
+  };
+  const text = attachmentTextDecoders(type, read(0, Math.min(byteCount, 2))).map(decoder =>
+    ({ decoder, scan: privateMaterialScanner(), decoded: true, foundText: false, rejected: false }));
+  if (!text.length && !matchesAttachmentReader(type, byteCount, read)) return false;
+  const scanRaw = privateMaterialScanner();
+  const digest = createHash('sha256');
+  function consume(state, bytes, stream) {
+    if (!state.decoded) return;
+    try {
+      const value = state.decoder.decode(bytes, { stream });
+      state.foundText ||= Boolean(value.trim());
+      state.rejected ||= /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(value) || state.scan(value);
+    } catch { state.decoded = false; }
+  }
+  for (let offset = 0; offset < byteCount; offset += 64 * 1024) {
+    const bytes = read(offset, Math.min(byteCount - offset, 64 * 1024));
+    try {
+      digest.update(bytes);
+      if (scanRaw(bytes.toString('latin1'))) return false;
+      for (const state of text) consume(state, bytes, true);
+    } finally { bytes.fill(0); }
+  }
+  for (const state of text) consume(state, undefined, false);
+  const decoded = text.find(state => state.decoded);
+  return digest.digest('hex') === expectedDigest && (!text.length || Boolean(decoded?.foundText && !decoded.rejected));
 }
 
 function privateMode(info, mode) {
@@ -196,6 +258,7 @@ export function openPrivateFileStore(directory, { now = Date.now, eventArtifacts
     }
 
     let inbox;
+    let ownerOriginals;
     function openOriginalInbox() {
       if (inbox) return inbox;
       db.exec(`
@@ -291,6 +354,11 @@ export function openPrivateFileStore(directory, { now = Date.now, eventArtifacts
 
     transaction(() => {});
     return {
+      openOwnerOriginals() {
+        ownerOriginals ??= openOwnerOriginalSpool({ db, directory, now,
+          knownLegacy: key => Boolean(known.get(key)), validate: validateOwnerOriginalFile, validReference });
+        return ownerOriginals;
+      },
       openOriginalInbox,
       park({ bindingKey, direction, id, name, bytes, directImage = false, ownerFile = false } = {}) {
         if (!validReference(bindingKey, direction, id) || !(bytes instanceof Uint8Array) ||

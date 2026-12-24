@@ -37,23 +37,24 @@ const bmffBrands = new Set(['isom', 'iso2', 'iso4', 'iso5', 'iso6', 'iso8', 'mp4
   'M4A ', 'M4V ', 'qt  ', 'dash']);
 const leadingBoxes = new Set(['free', 'skip', 'wide', 'mdat']);
 
-function mediaContainer(bytes) {
+function mediaContainer(byteCount, read) {
   let offset = 0;
-  for (let index = 0; index < 8 && offset + 8 <= bytes.length; index++) {
-    const type = bytes.toString('latin1', offset + 4, offset + 8);
-    let size = bytes.readUInt32BE(offset);
+  for (let index = 0; index < 8 && offset + 8 <= byteCount; index++) {
+    const bytes = read(offset, Math.min(byteCount - offset, 256));
+    const type = bytes.toString('latin1', 4, 8);
+    let size = bytes.readUInt32BE(0);
     let header = 8;
-    if (size === 1 && offset + 16 <= bytes.length) {
-      size = Number(bytes.readBigUInt64BE(offset + 8));
+    if (size === 1 && bytes.length >= 16) {
+      size = Number(bytes.readBigUInt64BE(8));
       header = 16;
     }
-    if (!size) size = bytes.length - offset;
-    if (size < header || size > bytes.length - offset) break;
+    if (!size) size = byteCount - offset;
+    if (size < header || size > byteCount - offset) break;
     if (type === 'moov' && size > header + 8) return { brands: [], quickTime: true };
     if (type === 'ftyp' && size >= header + 8 && (size - header) % 4 === 0) {
-      const start = offset + header;
+      const start = header;
       const brands = [bytes.toString('latin1', start, start + 4)];
-      for (let brand = start + 8; brand + 4 <= offset + Math.min(size, 256); brand += 4) {
+      for (let brand = start + 8; brand + 4 <= Math.min(size, bytes.length); brand += 4) {
         brands.push(bytes.toString('latin1', brand, brand + 4));
       }
       return { brands };
@@ -78,8 +79,20 @@ export function decodeAttachmentText(type, bytes) {
   return text?.trim() && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(text) ? text : null;
 }
 
+export function attachmentTextDecoders(type, prefix) {
+  if (!plainText.has(type.extension)) return [];
+  const bom = prefix.length >= 2 ? prefix.readUInt16BE(0) : 0;
+  const encodings = bom === 0xfffe ? ['utf-16le'] : bom === 0xfeff ? ['utf-16be'] : ['utf-8', 'gb18030'];
+  return encodings.map(encoding => new TextDecoder(encoding, { fatal: true }));
+}
+
 // Check the container without extracting it or reconstructing the original.
 export function matchesAttachmentContent(type, bytes) {
+  return matchesAttachmentReader(type, bytes.length, (offset, length) => bytes.subarray(offset, offset + length));
+}
+
+export function matchesAttachmentReader(type, byteCount, read) {
+  const bytes = read(0, Math.min(byteCount, 512));
   const { extension } = type;
   const prefixes = byExtension.get(extension);
   if (prefixes) return bytes.length >= 4 && prefixes.some(prefix => bytes.subarray(0, prefix.length).equals(prefix));
@@ -105,10 +118,11 @@ export function matchesAttachmentContent(type, bytes) {
       if (size.some(byte => byte > 127)) return false;
       offset = 10 + size.reduce((total, byte) => total * 128 + byte, 0) + ((bytes[5] & 0x10) ? 10 : 0);
     }
-    return bytes.length >= offset + 7 && (bytes.toString('ascii', offset, offset + 4) === 'ADIF' ||
-      (bytes[offset] === 0xff && (bytes[offset + 1] & 0xf6) === 0xf0));
+    if (offset + 7 > byteCount) return false;
+    const header = read(offset, 7);
+    return header.toString('ascii', 0, 4) === 'ADIF' || (header[0] === 0xff && (header[1] & 0xf6) === 0xf0);
   }
-  const { brands, quickTime } = mediaContainer(bytes);
+  const { brands, quickTime } = mediaContainer(byteCount, read);
   if (extension === '.avif') return brands.some(brand => avifBrands.has(brand));
   if (extension === '.heic') return brands.some(brand => heicBrands.has(brand));
   if (extension === '.heif') return brands.some(brand => heifBrands.has(brand) || heicBrands.has(brand));

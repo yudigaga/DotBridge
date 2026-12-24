@@ -13,12 +13,13 @@ import { verifyPeerBuildSource } from '../offline/ilink/peer-build-source.mjs';
 import { readPeerBuildProof } from './peer-build-notice.mjs';
 import { buildDeliveryPrefix } from './build-delivery-proof.mjs';
 import { createBuildDeliveryEndpoint, prepareBuildDelivery } from './build-delivery-endpoint.mjs';
-import { inboundHandoffTicketTtlMs, signInboundHandoffTicket } from './inbound-handoff-ticket.mjs';
+import { inboundHandoffTicketTtlMs, isInboundHandoffInbox, signInboundHandoffTicket, signInboundHandoffTicketV2 } from './inbound-handoff-ticket.mjs';
+import { inboundOriginalBytes, largeInboundLifetimeMs } from '../offline/ilink/attachment-limits.mjs';
 import { matchesKeys } from '../src/http.js';
 
 const workerModule = new URL('./v21-worker.mjs', import.meta.url);
 const shim = new URL('./worker-shim.mjs', import.meta.url).href;
-const expectedDigest = 'e665bc1772a83716770894123c59e69530d284283bd04929a31134e624c7cdc8';
+const expectedDigest = 'fc89e745e29652c0d8d7a22274cfc2a2add25b58ba91c3f038fd977524255039';
 if (createHash('sha256').update(readFileSync(workerModule)).digest('hex') !== expectedDigest) throw new Error('worker_bundle_hash_mismatch');
 const hook = registerHooks({
   resolve(specifier, context, next) {
@@ -125,16 +126,23 @@ export async function createStandalone({
   }
   if (inboundHandoffTicket !== undefined) {
     const pinned = inboundHandoffTicket;
+    const routed = matchesKeys(pinned, ['privateKey', 'bindingActive', 'inbox']);
     if (!allowBusiness || ownerProbe !== undefined || enableAttachmentHandoff !== true ||
         typeof privateAttachmentChannel?.describeInbound !== 'function' ||
-        !matchesKeys(pinned, ['projectLabel', 'hostId', 'projectId', 'threadId', 'pageId', 'privateKey', 'bindingActive']) ||
+        (routed ? !isInboundHandoffInbox(pinned.inbox) :
+        (!matchesKeys(pinned, ['projectLabel', 'hostId', 'projectId', 'threadId', 'pageId', 'privateKey', 'bindingActive']) ||
         typeof pinned.projectLabel !== 'string' || !/^[^\s]+$/u.test(pinned.projectLabel) || pinned.projectLabel.length > 120 ||
         !['hostId', 'projectId', 'threadId'].every(key => typeof pinned[key] === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/u.test(pinned[key])) ||
-        typeof pinned.pageId !== 'string' || !/^page_[a-f0-9]{32}$/u.test(pinned.pageId) ||
+        typeof pinned.pageId !== 'string' || !/^page_[a-f0-9]{32}$/u.test(pinned.pageId))) ||
         !(pinned.privateKey instanceof KeyObject) || pinned.privateKey.type !== 'private' || pinned.privateKey.asymmetricKeyType !== 'ed25519' ||
         typeof pinned.bindingActive !== 'function') throw new Error('inbound_handoff_ticket_configuration_invalid');
     const { projectLabel, hostId, projectId, threadId, pageId, privateKey, bindingActive } = pinned;
-    env.DOTBRIDGE_INBOUND_HANDOFF_TICKET = Object.freeze({ projectLabel, hostId, projectId, threadId, pageId,
+    env.DOTBRIDGE_INBOUND_HANDOFF_TICKET = Object.freeze(routed ? {
+      routed: true, bindingActive, ttlMs: inboundHandoffTicketTtlMs, maxBytes: inboundOriginalBytes,
+      jobLifetimeMs: largeInboundLifetimeMs,
+      inbox: Object.freeze({ hostId: pinned.inbox.hostId, inboxId: pinned.inbox.inboxId }),
+      sign: claims => signInboundHandoffTicketV2(privateKey, claims),
+    } : { projectLabel, hostId, projectId, threadId, pageId,
       bindingActive, ttlMs: inboundHandoffTicketTtlMs, sign: claims => signInboundHandoffTicket(privateKey, claims) });
   }
   if (allowBusiness && ownerProbe === undefined && typeof loadEventAuthorizationBinding === 'function') {

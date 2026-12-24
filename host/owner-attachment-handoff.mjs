@@ -1,16 +1,21 @@
 import { commonAttachmentType } from '../offline/ilink/attachment-types.mjs';
+import { eventArtifactBytes, inboundOriginalBytes } from '../offline/ilink/attachment-limits.mjs';
 import { ownerEventDigest } from './attachment-handoff-digest.mjs';
 import { batchedChunkBytes, segmentedChunkBytes } from './attachment-handoff-format.mjs';
 import { canUseAttachmentBase64, cloudHandoffPayload as payload, inspectAttachmentPart, isAttachmentEventId }
   from './attachment-handoff-source.mjs';
 import { createWechatSegmentedOriginal } from './attachment-handoff-transfer.mjs';
+import { readAttachmentBatch, streamAttachmentOriginal } from './attachment-handoff-stream.mjs';
 import { extractQuotedZipContext } from './attachment-handoff-zip.mjs';
 
 const recordReceipt = 'record_personal_receipt';
 const matchAttachment = 'match_personal_inbound_attachment';
 const receiverStatus = 'get_wechat_original_intake_status';
-const targetFields = ['hostId', 'projectId', 'threadId', 'pageId'];
+const nativeTargetFields = ['hostId', 'projectId', 'threadId'];
+const targetFields = [...nativeTargetFields, 'pageId'];
+const inboxFields = ['hostId', 'inboxId'];
 const attachmentKinds = ['archive', 'image', 'file'];
+const locator = value => typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,128}$(?![\s\S])/u.test(value);
 const readOriginal = 'read_personal_attachment';
 const authorize = 'authorize_personal_inbound_handoff';
 const collectSegment = 'collect_private_original_segment';
@@ -21,6 +26,12 @@ const record = value => value !== null && typeof value === 'object' && !Array.is
 
 function validTarget(target) {
   return record(target) && targetFields.every(key => typeof target[key] === 'string' && target[key].length > 0);
+}
+
+function exactLocator(value, fields) {
+  if (!record(value) || Object.keys(value).length !== fields.length ||
+      !fields.every(key => Object.hasOwn(value, key) && locator(value[key]))) return null;
+  return Object.freeze(Object.fromEntries(fields.map(field => [field, value[field]])));
 }
 
 async function call(tool, args) {
@@ -207,10 +218,13 @@ export async function runPrecedingFilesHandoff({ tools, target, files, commandEv
 // The caller supplies an event and complete outer text from its verified signed ingress.
 export async function runOwnerAttachmentHandoff({
   tools, toolAliases = {}, target, projectLabel, eventId, text, analyzeBeforeHandoff = false,
-  recoverOnly = false, now = Date.now, wait = ms => new Promise(resolve => setTimeout(resolve, ms)),
+  authoritativeRouting = false, resolveDestination, recoverOnly = false, now = Date.now,
+  wait = ms => new Promise(resolve => setTimeout(resolve, ms)),
 } = {}) {
   const blocked = (phase, details = {}) => ({ status: 'blocked', phase, ...details });
-  if (!validTarget(target) || typeof projectLabel !== 'string' || !projectLabel.trim() ||
+  if (typeof authoritativeRouting !== 'boolean' || (authoritativeRouting ? target !== undefined || projectLabel !== undefined ||
+    (!recoverOnly && typeof resolveDestination !== 'function') : !validTarget(target) ||
+    typeof projectLabel !== 'string' || !projectLabel.trim() || resolveDestination !== undefined) ||
       !isAttachmentEventId(eventId) || typeof text !== 'string' || !text.trim() ||
       typeof analyzeBeforeHandoff !== 'boolean' || typeof recoverOnly !== 'boolean' ||
       typeof now !== 'function' || typeof wait !== 'function') return blocked('command');
@@ -220,7 +234,6 @@ export async function runOwnerAttachmentHandoff({
   if (!record(toolAliases) || !canUseAttachmentBase64()) return blocked('tools');
   const selectedTools = Object.fromEntries(required.map(key => [key, tools?.[toolAliases[key] ?? key]]));
   if (Object.values(selectedTools).some(tool => typeof tool !== 'function')) return blocked('tools');
-  const route = Object.freeze(Object.fromEntries(targetFields.map(key => [key, target[key]])));
   const fresh = expiresAt => {
     const at = now();
     return Number.isSafeInteger(at) && at > 0 && at < expiresAt;
@@ -229,41 +242,100 @@ export async function runOwnerAttachmentHandoff({
   try { outerDigest = ownerEventDigest({ eventId, text }); }
   catch { return blocked('command'); }
 
-  const acknowledged = payload(await call(selectedTools[recordReceipt], { eventId }));
-  if (acknowledged?.outcome !== 'receipt_recorded' || acknowledged.eventId !== eventId) return blocked('receipt');
-  let matched = payload(await call(selectedTools[matchAttachment], { eventId }));
-  let deadline = Infinity;
+  const acknowledged = authoritativeRouting && recoverOnly ? null : payload(await call(selectedTools[recordReceipt], { eventId }));
+  const received = acknowledged?.outcome === 'receipt_recorded' && acknowledged.eventId === eventId;
+  if (!received && !authoritativeRouting) return blocked('receipt');
+  const selectedTarget = received && authoritativeRouting ? exactLocator(await call(resolveDestination, text), nativeTargetFields) : null;
+  if (received && authoritativeRouting && !selectedTarget) return blocked('ambiguous_route');
+  const matchRequest = { eventId, ...(!received ? { resumeOnly: true } : authoritativeRouting ?
+    { outerText: text, target: selectedTarget } : {}) };
+  let matched = payload(await call(selectedTools[matchAttachment], matchRequest));
+  let receiptDeadline = Infinity;
   for (let interval = 1000; matched?.outcome === 'waiting_for_receipts'; interval = Math.min(interval * 2, 8000)) {
     if (!Number.isSafeInteger(matched.expiresAt)) return blocked('waiting_for_receipts');
-    deadline = Math.min(deadline, matched.expiresAt);
-    if (!fresh(deadline)) return blocked('waiting_for_receipts');
-    await wait(Math.min(deadline - now(), interval));
-    if (!fresh(deadline)) return blocked('waiting_for_receipts');
-    matched = payload(await call(selectedTools[matchAttachment], { eventId }));
+    receiptDeadline = Math.min(receiptDeadline, matched.expiresAt);
+    if (!fresh(receiptDeadline)) return blocked('waiting_for_receipts');
+    await wait(Math.min(receiptDeadline - now(), interval));
+    if (!fresh(receiptDeadline)) return blocked('waiting_for_receipts');
+    matched = payload(await call(selectedTools[matchAttachment], matchRequest));
   }
   const matchKind = matched?.matchKind;
-  if (matched?.outcome !== 'matched' || matched.projectLabel !== projectLabel ||
+  if (authoritativeRouting && ['ambiguous_route', 'route_ambiguous', 'ambiguous_destination', 'needs_attachment_target'].includes(matched?.outcome)) {
+    return blocked('ambiguous_route');
+  }
+  if (matched?.outcome !== 'matched' || (!authoritativeRouting && matched.projectLabel !== projectLabel) ||
       !['native_quote', 'preceding_files'].includes(matchKind) ||
       !Number.isSafeInteger(matched.expiresAt)) return blocked('match');
-  deadline = Math.min(deadline, matched.expiresAt);
+  if (authoritativeRouting && receiptDeadline !== Infinity && !fresh(receiptDeadline)) return blocked('waiting_for_receipts');
+  let deadline = authoritativeRouting ? matched.expiresAt : Math.min(receiptDeadline, matched.expiresAt);
   if (!fresh(deadline)) return blocked('window_expired');
 
+  const route = authoritativeRouting ? exactLocator(matched.target, nativeTargetFields) :
+    Object.freeze(Object.fromEntries(targetFields.map(field => [field, target[field]])));
+  const inbox = authoritativeRouting ? exactLocator(matched.inbox, inboxFields) : null;
+  if (authoritativeRouting && (!route || !inbox || inbox.hostId !== route.hostId ||
+      (selectedTarget && nativeTargetFields.some(field => route[field] !== selectedTarget[field])))) return blocked('route');
   const quoted = matchKind === 'native_quote';
-  const originals = quoted ? [{ eventId: matched.eventId, attachmentId: matched.attachmentId }] : matched.files;
-  if (!Array.isArray(originals) || !originals.length || originals.length >= 64 ||
-      originals.some(file => !file || !isAttachmentEventId(file.eventId) || file.eventId === eventId ||
+  const matchedFiles = quoted ? [{ eventId: matched.eventId, attachmentId: matched.attachmentId,
+    ...(authoritativeRouting && { jobId: matched.jobId }) }] : matched.files;
+  if (!Array.isArray(matchedFiles) || !matchedFiles.length || matchedFiles.length >= 64 ||
+      matchedFiles.some(file => !file || !isAttachmentEventId(file.eventId) || file.eventId === eventId ||
         !isAttachmentEventId(file.attachmentId) || (!quoted && !attachmentKinds.includes(file.kind))) ||
-      new Set(originals.map(file => file.eventId)).size !== originals.length ||
-      new Set(originals.map(file => file.attachmentId)).size !== originals.length) return blocked('selection');
+      new Set(matchedFiles.map(file => file.eventId)).size !== matchedFiles.length ||
+      new Set(matchedFiles.map(file => file.attachmentId)).size !== matchedFiles.length) return blocked('selection');
+  if (authoritativeRouting && (matchedFiles.some(file => !isAttachmentEventId(file.jobId)) ||
+      new Set(matchedFiles.map(file => file.jobId)).size !== matchedFiles.length)) return blocked('selection');
+  const originals = authoritativeRouting ? matchedFiles.map(({ eventId, attachmentId, jobId, kind }) =>
+    Object.freeze({ eventId, attachmentId, jobId, kind })) : matchedFiles;
+  const { expiresAt } = matched;
 
   const receiver = payload(await call(selectedTools[receiverStatus], {}));
   if (receiver?.outcome !== 'ready_for_signed_original' || receiver.mode !== 'seoul_signed_original' ||
-      targetFields.some(key => key !== 'pageId' && receiver[key] !== route[key]) ||
-      (receiver.pageId !== undefined && receiver.pageId !== route.pageId) ||
+      (authoritativeRouting ? inboxFields.some(key => receiver[key] !== inbox[key]) :
+        targetFields.some(key => (key !== 'pageId' || receiver.pageId !== undefined) && receiver[key] !== route[key])) ||
       receiver.batchBytes !== batchedChunkBytes || receiver.resumable !== true ||
       (receiver.expiresAt !== undefined && !Number.isSafeInteger(receiver.expiresAt))) return blocked('receiver_ready');
   deadline = Math.min(deadline, receiver.expiresAt ?? deadline);
   if (!fresh(deadline)) return blocked('window_expired');
+
+  if (authoritativeRouting) {
+    const maxBytes = receiver.maxBytes ?? eventArtifactBytes;
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > inboundOriginalBytes) return blocked('receiver_ready');
+    const metadata = [];
+    // Check every selected original before authorizing any of them. Keep only its metadata.
+    for (const file of originals) {
+      if (!fresh(deadline)) return blocked('window_expired');
+      const head = await readAttachmentBatch(selectedTools[readOriginal], file, eventId, 0);
+      if (!fresh(deadline)) return blocked('window_expired');
+      if (!head || (!quoted && commonAttachmentType(head.metadata.name)?.kind !== file.kind)) {
+        return blocked('source_verification_failed');
+      }
+      if (head.metadata.byteCount > maxBytes) return blocked('receiver_ready');
+      metadata.push(head.metadata);
+    }
+
+    const version = Object.freeze({ expiresAt, commandEventId: eventId });
+    const results = new Array(originals.length);
+    let next = 0;
+    async function worker() {
+      while (next < originals.length) {
+        const index = next++;
+        results[index] = await streamAttachmentOriginal({ selection: originals[index], inbox,
+          version, metadata: metadata[index], readOriginal: selectedTools[readOriginal], authorize: selectedTools[authorize],
+          readProgress: selectedTools[readProgress], collectBatch: selectedTools[collectBatch], grouped: !quoted, recoverOnly, now, wait, deadline });
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(2, originals.length) }, worker));
+    const savedCount = results.filter(result => result.status === 'saved').length;
+    if (savedCount !== originals.length || !fresh(deadline) ||
+        new Set(results.map(result => result.receipt?.path)).size !== originals.length) {
+      return blocked(fresh(deadline) ? 'handoff' : 'window_expired', { savedCount, stages: results.map(result => result.stages) });
+    }
+    const files = originals.map(({ eventId: originalEventId, attachmentId }, index) =>
+      ({ eventId: originalEventId, attachmentId, ...results[index].receipt }));
+    return { status: 'saved', eventId, matchKind, outerDigest, files, target: route, inbox,
+      ...(quoted && analyzeBeforeHandoff && { analysis: { status: 'unavailable', sha256: files[0].sha256 } }) };
+  }
 
   async function readHead(file) {
     const args = { eventId: file.eventId, attachmentId: file.attachmentId, offset: 0, expectedSha256: null };

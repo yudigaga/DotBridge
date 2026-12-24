@@ -20,6 +20,16 @@ API 与唯一微信 Peer 使用同一个附件目录，环境变量为 `DOTBRIDG
 
 调用方可使用 `host/owner-attachment-handoff.mjs` 的 `runOwnerAttachmentHandoff`，传入核实后的外层正文、事件 ID、固定目标和本安装的工具映射。在 Windows 专用用户下，通过私有 MCP 隧道启动 `node host/wei/wei-native-ticket-host.mjs --config <私有配置的绝对路径>`。配置包含 `privateRoot`、`receivedDirectory`、`publicKeyFile`、`publicKeySha256`、`ownerSid`、`target`（`hostId`、`projectId`、`threadId`）和 `pageId`。接收目录必须位于私有根目录内，由配置的 Windows 用户和 SYSTEM 保护。连接后先核对 `get_wechat_original_intake_status` 返回的固定路由和可续传状态。
 
+### 按本次指令选择会话和接收大文件
+
+在 API 和 Peer 同时启用 `DOTBRIDGE_ATTACHMENT_HANDOFF_V2=1`，并在 API 将 `DOTBRIDGE_INBOUND_HANDOFF_TICKET` 改为 `2`。该模式仍需要 `DOTBRIDGE_ATTACHMENT_HANDOFF=1` 和签票私钥。API 的 `inbound-handoff-inbox` 主机凭据为 `{bindingKey,hostId,inboxId}`。`bindingKey` 取自当前配对，`hostId` 对应已授权的原生 Codex 宿主，`inboxId` 是该私有接收端的标识。首尔和 WEI 使用同一接收端标识。
+
+可以说「把我引用的日志交给示例应用里的启动排查会话」。Dot 每次用原生 Codex 工具查当前项目和未归档会话，按项目归属选出唯一目标。调用 `runOwnerAttachmentHandoff` 时使用 `authoritativeRouting: true` 和执行当前目录查询的 `resolveDestination`。首尔核对同一签名指令并登记目标供该次交接去重。项目或会话有歧义时请本人补充。连续附件仍需明确件数。整组取得保存回执后，Dot 在原生目录读回同一目标并向该会话交接一次。
+
+WEI 的 V2 配置使用 `mode: "signed-original-v2"`、`hostId` 和 `inboxId`。需要跨供应商查找时，可在同一份私有配置中设置 `appServerExecutable` 为已安装的 Codex `codex.exe` 的绝对路径。此能力读取当前账号未归档会话的目录元数据。没有原生项目归属的会话只接受与唯一已登记工作区根目录完全相符的工作目录。短票把指令、传输任务和原件锁定到本人的私有收件区。WEI 从私有暂存文件恢复偏移，最终校验整件 SHA-256 后才原子落盘。
+
+V2 的普通文件原件上限为 100 MiB。较大的原件分块写入首尔私有暂存，按 1 MiB 传送。短票仍最多有效 90 秒，已登记的传输任务可在原件、收件端和订阅授权仍有效时重新签票。原生图片仍按图片入口限额处理。V2 的 ZIP 内容由收到原件的会话分析。
+
 ## 发送流程
 
 1. 对当前签名事件调用 `record_personal_receipt`。回执成功后才调用 `reserve_personal_attachment_result`。

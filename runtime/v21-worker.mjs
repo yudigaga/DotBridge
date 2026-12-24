@@ -6296,10 +6296,26 @@ function precedingAttachmentRequest(text) {
   const command = attachmentProjectCommand(text);
   if (!command) return null;
   const match = /^(?:请[\p{Zs}\t]*)?(?:把|将)[\p{Zs}\t]*(?:上边|上面|上方|前面|上述)的?[\p{Zs}\t]*(.+?)[\p{Zs}\t]*(?:一起|一并|全部|都)?[\p{Zs}\t]*(?:发送给|发给|转发给|转交给|交给|交到)[\p{Zs}\t]*(?:这个项目的|项目的)?原会话(?:(?:[\p{Zs}\t]*[，。；,;：:！!]|[\p{Zs}\t]*(?=分析|排查|定位|核对|检查|处理|复查|进行|做|看看))[^\r\n]*)?$/u.exec(command.instruction);
-  if (!match) return null;
+  const counts = match && attachmentCounts(match[1]);
+  return counts ? { projectLabel: command.projectLabel, counts } : null;
+}
+function routedAttachmentCounts(text) {
+  const command = attachmentProjectCommand(text);
+  const match = /^(?:请[\p{Zs}\t]*)?(?:把|将)[\p{Zs}\t]*(?:上边|上面|上方|前面|上述)的?[\p{Zs}\t]*(.+?)[\p{Zs}\t]*(?:[，,][\p{Zs}\t]*)?(?:一起|一并|全部|都)?[\p{Zs}\t]*(?:发送给|发给|转发给|转交给|交给|交到)[\p{Zs}\t]*\S/u.exec(command?.instruction ?? text);
+  return match ? attachmentCounts(match[1]) : null;
+}
+function routedQuotedHandoff(text) {
+  if (/(?:交给|转交|发给|发送给|交到|交付)/u.test(text)) return true;
+  const body = text.replace(/^#传送门(?=$|[\p{Zs}\t，,。；;：:！!])/u, "");
+  return body.split(/[，,。；;：:！？!?\r\n]+/u).some(clause => {
+    const intent = /^(?:(?:请|麻烦)[\p{Zs}\t]*)?(?:(?:把|将|用)[\p{Zs}\t]*(?:(?:上面的|刚才的|引用的|这份|这个|这张)[\p{Zs}\t]*)?(?:文件|附件|原件|日志|压缩包|图片|照片|截图|表格)[\p{Zs}\t]*)?(?:(?:将|再|直接)[\p{Zs}\t]*)?给[\p{Zs}\t]*(\S.*?)(?:分析|排查|定位|核对|检查|处理|复查)(?:一下)?$/u.exec(clause.trim());
+    return intent && !["我", "我们"].includes(intent[1].trim());
+  });
+}
+function attachmentCounts(description) {
   const counts = { archive: 0, image: 0, file: 0 };
   const digits = "零一二三四五六七八九";
-  for (const term of match[1].split(/[\p{Zs}\t]*(?:和|与|及|、|，|,)[\p{Zs}\t]*/u)) {
+  for (const term of description.split(/[\p{Zs}\t]*(?:和|与|及|、|，|,)[\p{Zs}\t]*/u)) {
     const part = /^([0-9０-９一二两三四五六七八九十]+)[\p{Zs}\t]*(?:(?:个|份)[\p{Zs}\t]*(日志|压缩包|文件)|(?:张|幅)[\p{Zs}\t]*(图片|照片|截图))$/u.exec(term);
     if (!part) return null;
     const kind = part[2] === "文件" ? "file" : part[2] ? "archive" : "image";
@@ -6312,13 +6328,13 @@ function precedingAttachmentRequest(text) {
     counts[kind] = count;
   }
   const count = counts.archive + counts.image + counts.file;
-  return count > 0 && count < MAX_ACTIVE ? { projectLabel: command.projectLabel, counts } : null;
+  return count > 0 && count < MAX_ACTIVE ? counts : null;
 }
 function nextAttachmentIntake(text) {
   const match = /^#([\p{L}\p{N}][\p{L}\p{M}\p{N}_().（）-]{0,119}) +(?:请[ \t]*)?(?:把|将)?[ \t]*(?:下(?:一)?(?:份|个)|接下来(?:要)?发的)(附件|文件|原件|日志|压缩包)[ \t]*(?:交给|转交给|交到)[ \t]*(?:这个项目的|项目的)?原会话[。！! \t]*$/u.exec(text);
   return match ? { projectLabel: match[1], archiveOnly: ["日志", "压缩包"].includes(match[2]) } : null;
 }
-async function normalizeWechatInbound({ mode, binding, delivery, lookupReference, now = Date.now(), digestQuote = weixinQuoteChecksum, projects, ownerCommandTransport = false, attachmentReference = null, quoteProjectLabel = null, precedingFiles = false, preserveAttachmentRequest = false }) {
+async function normalizeWechatInbound({ mode, binding, delivery, lookupReference, now = Date.now(), digestQuote = weixinQuoteChecksum, projects, ownerCommandTransport = false, attachmentReference = null, quoteProjectLabel = null, precedingFiles = false, routedAttachmentRequest = false, preserveAttachmentRequest = false }) {
   if (mode !== "manual" && mode !== "auto") return deny2("forwarding_off");
   if (!isRecord(binding)) return deny2("binding_unavailable");
   const peer = isOwnerPeer(binding);
@@ -6345,7 +6361,7 @@ async function normalizeWechatInbound({ mode, binding, delivery, lookupReference
   const commandPrefix = manualPrefix.exec(rawText)?.[0];
   const commandBody = commandPrefix ? rawText.slice(commandPrefix.length) : rawText;
   const ownerCommand = ownerCommandTransport && peer && (mode === "auto" || Boolean(commandPrefix)) &&
-    (precedingFiles || Boolean(attachmentReference && quoteProjectLabel) ||
+    (routedAttachmentRequest || precedingFiles || Boolean(attachmentReference && quoteProjectLabel) ||
       /^#[\p{L}\p{N}][\p{L}\p{M}\p{N}_().（）-]{0,119} +[^\s\p{C}][^\r\n\p{C}]*$(?![\s\S])/u.test(commandBody));
   if (ownerCommand) {
     text = commandBody;
@@ -6563,6 +6579,23 @@ var PersonalStore = class extends DurableObject {
         preceding_generic_files INTEGER,
         attachment_event_id TEXT UNIQUE REFERENCES personal_events(id) ON DELETE CASCADE
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS personal_inbound_handoff_routes (
+        command_event_id TEXT PRIMARY KEY REFERENCES personal_events(id) ON DELETE CASCADE,
+        subscription_id TEXT NOT NULL,
+        outer_digest TEXT,
+        route TEXT NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS personal_inbound_handoff_jobs (
+        job_id TEXT PRIMARY KEY,
+        command_event_id TEXT NOT NULL REFERENCES personal_inbound_handoff_routes(command_event_id) ON DELETE CASCADE,
+        original_event_id TEXT NOT NULL REFERENCES personal_events(id) ON DELETE CASCADE,
+        attachment_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        byte_count INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        expires_at INTEGER NOT NULL,
+        UNIQUE(command_event_id, original_event_id)
+      ) STRICT;
       CREATE TABLE IF NOT EXISTS personal_attachment_intakes (
         command_event_id TEXT PRIMARY KEY REFERENCES personal_events(id) ON DELETE CASCADE,
         subscription_id TEXT NOT NULL,
@@ -6614,6 +6647,9 @@ var PersonalStore = class extends DurableObject {
         body TEXT NOT NULL, expires_at INTEGER NOT NULL
       ) STRICT;
     `);
+    if (!this.#sql("PRAGMA table_info(personal_inbound_handoff_routes)").toArray().some(({ name }) => name === "outer_digest")) {
+      this.#sql("ALTER TABLE personal_inbound_handoff_routes ADD COLUMN outer_digest TEXT");
+    }
     const handoffColumns = this.#sql("PRAGMA table_info(personal_attachment_handoffs)").toArray();
     if (!handoffColumns.some(({ name }) => name === "project_label")) {
       this.#sql("ALTER TABLE personal_attachment_handoffs ADD COLUMN project_label TEXT");
@@ -6750,6 +6786,7 @@ var PersonalStore = class extends DurableObject {
     }
     this.#sql("DELETE FROM personal_task_watches WHERE expires_at<=?", now);
     this.#sql("DELETE FROM personal_task_sources WHERE expires_at<=?", now);
+    this.#sql("DELETE FROM personal_inbound_handoff_jobs WHERE expires_at<=?", now);
     this.#sql("DELETE FROM personal_task_notices WHERE expires_at<=?", now);
     this.#sql("UPDATE personal_task_subscription SET prior_signing_key=NULL,previous_key_until=NULL WHERE previous_key_until<=?", now);
     const probe = this.env.DOTBRIDGE_OWNER_PROBE;
@@ -7003,11 +7040,11 @@ var PersonalStore = class extends DurableObject {
       return true;
     });
   }
-  #taskSource(scope, args, now) {
+  #taskSource(scope, args, now, routed = false) {
     return this.#row(`SELECT e.occurred_at,e.retain_until,s.can_open FROM personal_events e JOIN personal_task_sources s ON e.id=s.event_id
-      WHERE e.id=? AND e.active=1 AND e.received=1 AND e.event_state='accepted' AND e.payload_until>?
+      WHERE e.id=? AND e.received=1 AND e.event_state='accepted' AND (?=1 OR (e.active=1 AND e.payload_until>?))
       AND e.grant_id=? AND s.subscription_id=? AND s.pairing_key=? AND s.outer_digest=? AND s.expires_at>?`,
-      args.eventId, now, scope.grantId, scope.sourceSubscription, scope.bindingKey, args.outerDigest, now);
+      args.eventId, Number(routed), now, scope.grantId, scope.sourceSubscription, scope.bindingKey, args.outerDigest, now);
   }
   #watchView(row) {
     return { watchId: row.watch_id, marker: "wxjob-" + row.watch_id, projectId: row.project_id, threadId: row.thread_id,
@@ -7041,7 +7078,7 @@ var PersonalStore = class extends DurableObject {
     return this.#row(`SELECT n.request_id AS requestId,w.grant_id AS grantId FROM personal_task_notices n
       JOIN personal_task_watches w ON n.watch_id=w.watch_id WHERE n.expires_at>? ORDER BY n.rowid LIMIT 1`,Date.now());
   }
-  async trackTask(scope, args, textDigest) {
+  async trackTask(scope, args, textDigest, verifiedHandoff) {
     const answer = this.#transaction(now => {
       const sub = this.#liveTaskSubscription(scope, now);
       if (!sub) return null;
@@ -7054,9 +7091,14 @@ var PersonalStore = class extends DurableObject {
         return { watches: rows.map(w => this.#watchView(w)) };
       }
       if (args.action === "open") {
-        const source = this.#taskSource(scope, args, now);
+        const handoff = this.#inboundHandoffTarget(args.eventId, scope.sourceSubscription);
+        if (handoff && (JSON.stringify(handoff) !== JSON.stringify(verifiedHandoff) ||
+            args.projectId !== handoff.target.projectId || args.threadId !== handoff.target.threadId ||
+            !this.#authorizedInboundHandoff(args.eventId, scope.grantId, scope.sourceSubscription, now) ||
+            !this.#routedMatch(args.eventId, handoff, this.#inboundHandoffJobs(args.eventId), now))) return null;
+        const source = this.#taskSource(scope, args, now, Boolean(handoff));
         if (!source || this.#row("SELECT 1 FROM personal_task_schedules WHERE event_id=?",args.eventId)) return null;
-        if (!source.can_open) {
+        if (!handoff && !source.can_open) {
           const policy = this.env.DOTBRIDGE_INBOUND_HANDOFF_TICKET;
           if (!policy || args.projectId !== policy.projectId || args.threadId !== policy.threadId) return null;
           const quoteMatch = this.#row(`
@@ -7206,7 +7248,7 @@ var PersonalStore = class extends DurableObject {
   #probeEvent(probe) {
     return this.#row("SELECT event_id FROM personal_owner_probes WHERE marker_sha = ?", probe.markerHash)?.event_id;
   }
-  async enqueue({ messageKey, sourceId, text, quote, occurredAt, expectedRevision, oneShotDeadline, attachmentId, attachmentKind, attachmentSubscription, attachmentHandoff, attachmentIntake, eventAuthorizationBinding, peerBuildSource, ownerFileIntent, resultBinding, taskBinding, quoteUnavailable }) {
+  async enqueue({ messageKey, sourceId, text, quote, occurredAt, expectedRevision, oneShotDeadline, attachmentId, attachmentKind, attachmentSubscription, attachmentHandoff, attachmentIntake, eventAuthorizationBinding, peerBuildSource, ownerFileIntent, resultBinding, taskBinding, quoteUnavailable, verifiedLargeOriginal = false }) {
     const attachment = attachmentId !== void 0;
     const validContent = attachment
       ? isUuid(attachmentId) && Boolean(attachmentSubscription) && sourceId === void 0 && text === void 0 && quote === void 0 && oneShotDeadline === void 0
@@ -7214,7 +7256,7 @@ var PersonalStore = class extends DurableObject {
     if (typeof messageKey !== "string" || !hex256.test(messageKey) || !validContent || !Number.isSafeInteger(occurredAt) || expectedRevision !== void 0 && (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) || oneShotDeadline !== void 0 && !Number.isSafeInteger(oneShotDeadline)) {
       return failure("invalid_input");
     }
-    const resultId = resultBinding || taskBinding ? crypto.randomUUID() : null;
+    const resultId = resultBinding || taskBinding || attachmentHandoff?.pendingRoute ? crypto.randomUUID() : null;
     const outerDigest = resultId && await sha256Hex2(resultId + "\n" + text);
     const result2 = this.#transaction((now) => {
       const state = this.#state();
@@ -7225,7 +7267,9 @@ var PersonalStore = class extends DurableObject {
       }
       if (state.mode === "off") return failure("paused");
       if (expectedRevision !== void 0 && state.accept_after !== expectedRevision) return failure("mode_changed");
-      if (occurredAt <= state.accept_after || occurredAt < now - SOURCE_AGE_MS || occurredAt > now + 5e3) return failure("stale");
+      const ageLimit = attachment && verifiedLargeOriginal && this.env.DOTBRIDGE_INBOUND_HANDOFF_TICKET?.routed
+        ? this.env.DOTBRIDGE_INBOUND_HANDOFF_TICKET.jobLifetimeMs : SOURCE_AGE_MS;
+      if (occurredAt <= state.accept_after || occurredAt < now - ageLimit || occurredAt > now + 5e3) return failure("stale");
       if (!state.subscription_id) return failure("no_subscription");
       if (peerBuildSource && (attachment || oneShotDeadline !== void 0 || probe !== void 0 ||
           text !== PROJECT_BUILD_COMMAND || quote !== null || providerId(sourceId) !== sourceId ||
@@ -7293,6 +7337,8 @@ var PersonalStore = class extends DurableObject {
           id, state.subscription_id, attachmentHandoff.quotedId, attachmentHandoff.projectLabel ?? null,
           attachmentHandoff.precedingFiles?.archive ?? null, attachmentHandoff.precedingFiles?.image ?? null,
           attachmentHandoff.precedingFiles?.file ?? null);
+        if (attachmentHandoff.pendingRoute) this.#sql(`INSERT INTO personal_inbound_handoff_routes
+          (command_event_id, subscription_id, outer_digest, route) VALUES (?,?,?,'null')`, id, state.subscription_id, outerDigest);
       }
       if (peerBuildSource) {
         this.#reservePeerBuild(id, sourceId, occurredAt, state, peerBuildSource, now);
@@ -7304,7 +7350,7 @@ var PersonalStore = class extends DurableObject {
         if (sub && sub.source_subscription === state.subscription_id && sub.grant_id === state.grant_id &&
             sub.pairing_key === taskBinding && sub.owner_key_version === state.owner_key_version) {
           this.#sql("INSERT INTO personal_task_sources VALUES (?,?,?,?,?,?)", id, taskBinding,
-            state.subscription_id, outerDigest, now + PAYLOAD_TTL_MS, Number(!quoteUnavailable && !attachmentHandoff?.precedingFiles));
+            state.subscription_id, outerDigest, now + PAYLOAD_TTL_MS, Number(!quoteUnavailable && !attachmentHandoff?.precedingFiles && !attachmentHandoff?.pendingRoute));
         }
       }
       if (resultBinding && this.env.DOTBRIDGE_XIAOZHI_UPLOAD && !attachment && !oneShotDeadline &&
@@ -7387,6 +7433,115 @@ var PersonalStore = class extends DurableObject {
         Boolean(this.#row("SELECT 1 FROM personal_attachment_events WHERE event_id = ? AND attachment_id = ?", eventId, attachmentId));
     });
   }
+  #inboundHandoffTarget(commandEventId, subscriptionId) {
+    const row = this.#row("SELECT route FROM personal_inbound_handoff_routes WHERE command_event_id=? AND subscription_id=?",
+      commandEventId, subscriptionId);
+    const handoff = row ? JSON.parse(row.route) : null;
+    return matchesKeys(handoff, ["target", "inbox"]) && inboundHandoffTarget(handoff.target) &&
+      matchingInboundInbox(this.env.DOTBRIDGE_INBOUND_HANDOFF_TICKET?.inbox, handoff.inbox) &&
+      handoff.target.hostId === handoff.inbox.hostId ? handoff : null;
+  }
+  inboundHandoffTarget(commandEventId, grantId, subscriptionId) {
+    return this.#transaction(now => this.#authorizedInboundHandoff(commandEventId, grantId, subscriptionId, now));
+  }
+  #inboundHandoffEvent(commandEventId, grantId, subscriptionId, now) {
+    const state = this.#state();
+    const event = this.#event(commandEventId);
+    if (!this.env.DOTBRIDGE_INBOUND_HANDOFF_TICKET?.routed || !event?.received ||
+        !["accepted", "sending"].includes(event.event_state) || (!event.active && event.event_state !== "accepted") ||
+        event.grant_id !== grantId || state.grant_id !== grantId || state.subscription_id !== subscriptionId ||
+        state.expires_at <= now || state.mode !== "auto" || !state.replies_enabled || event.occurred_at <= state.accept_after) return null;
+    return event;
+  }
+  #authorizedInboundHandoff(commandEventId, grantId, subscriptionId, now) {
+    return this.#inboundHandoffEvent(commandEventId, grantId, subscriptionId, now)
+      ? this.#inboundHandoffTarget(commandEventId, subscriptionId) : null;
+  }
+  freezeInboundTarget(commandEventId, grantId, subscriptionId, digest, target) {
+    return this.#transaction(now => {
+      const event = this.#inboundHandoffEvent(commandEventId, grantId, subscriptionId, now);
+      if (!event?.active || event.payload_until <= now) return null;
+      const inbox = this.env.DOTBRIDGE_INBOUND_HANDOFF_TICKET.inbox;
+      if (!inboundHandoffTarget(target) || target.hostId !== inbox.hostId) return null;
+      const pending = this.#row(`SELECT route FROM personal_inbound_handoff_routes WHERE command_event_id=?
+        AND subscription_id=? AND outer_digest=?`, commandEventId, subscriptionId, digest);
+      if (!pending) return null;
+      const handoff = { target: { hostId: target.hostId, projectId: target.projectId, threadId: target.threadId }, inbox };
+      const encoded = JSON.stringify(handoff);
+      if (pending.route !== "null") return pending.route === encoded ? handoff : null;
+      this.#sql("UPDATE personal_inbound_handoff_routes SET route=? WHERE command_event_id=?", encoded, commandEventId);
+      return handoff;
+    });
+  }
+  #inboundHandoffJobs(commandEventId) {
+    return this.#sql(`SELECT job_id AS jobId, original_event_id AS eventId, attachment_id AS attachmentId,
+      name, byte_count AS byteCount, sha256, expires_at AS expiresAt FROM personal_inbound_handoff_jobs
+      WHERE command_event_id=? ORDER BY rowid`, commandEventId).toArray();
+  }
+  #routedMatch(commandEventId, handoff, jobs, now) {
+    if (!jobs.length || jobs.some(job => job.expiresAt <= now)) return null;
+    const scope = { ...handoff, expiresAt: Math.min(...jobs.map(job => job.expiresAt)) };
+    const grouped = this.#row("SELECT preceding_archives FROM personal_attachment_handoffs WHERE command_event_id=?",
+      commandEventId)?.preceding_archives != null;
+    const files = jobs.map(({ jobId, eventId, attachmentId }) => ({ jobId, eventId, attachmentId }));
+    if (grouped) {
+      for (const file of files) {
+        const kind = this.#row("SELECT attachment_kind FROM personal_attachment_events WHERE event_id=?", file.eventId)?.attachment_kind;
+        if (!["archive", "image", "file"].includes(kind)) return null;
+        file.kind = kind;
+      }
+      return { outcome: "matched", matchKind: "preceding_files", ...scope, files };
+    }
+    return files.length === 1 ? { outcome: "matched", matchKind: "native_quote", ...scope, ...files[0] } : null;
+  }
+  routedInboundMatch(commandEventId, grantId, subscriptionId) {
+    return this.#transaction(now => {
+      const handoff = this.#authorizedInboundHandoff(commandEventId, grantId, subscriptionId, now);
+      return handoff ? this.#routedMatch(commandEventId, handoff, this.#inboundHandoffJobs(commandEventId), now) : null;
+    });
+  }
+  freezeRoutedInboundJobs(commandEventId, grantId, subscriptionId, candidates) {
+    return this.#transaction(now => {
+      const target = this.#authorizedInboundHandoff(commandEventId, grantId, subscriptionId, now);
+      if (!target) return null;
+      const jobs = this.#inboundHandoffJobs(commandEventId);
+      if (jobs.length) return this.#routedMatch(commandEventId, target, jobs, now);
+      const command = this.#event(commandEventId);
+      if (!command.active || command.payload_until <= now) return null;
+      const handoff = this.#row("SELECT * FROM personal_attachment_handoffs WHERE command_event_id=?", commandEventId);
+      const expected = handoff?.preceding_archives != null
+        ? this.#sql(`SELECT attachment_event_id AS eventId, attachment_id AS attachmentId FROM personal_preceding_attachment_members
+          WHERE command_event_id=? ORDER BY position`, commandEventId).toArray()
+        : handoff?.attachment_event_id && handoff.quoted_attachment_id
+          ? [{ eventId: handoff.attachment_event_id, attachmentId: handoff.quoted_attachment_id }] : [];
+      if (!expected.length || expected.length !== candidates.length ||
+          expected.some((item, index) => item.eventId !== candidates[index].eventId || item.attachmentId !== candidates[index].attachmentId)) return null;
+      const policy = this.env.DOTBRIDGE_INBOUND_HANDOFF_TICKET;
+      const expiresAt = Math.min(now + policy.jobLifetimeMs, command.retain_until, this.#state().expires_at,
+        ...candidates.map(file => file.expiresAt));
+      if (!Number.isSafeInteger(expiresAt) || expiresAt <= now || candidates.some(file => {
+        const event = this.#event(file.eventId);
+        return !event?.active || !event.received || event.event_state !== "accepted" || event.grant_id !== grantId ||
+          !Number.isSafeInteger(file.byteCount) || file.byteCount < 1 || file.byteCount > policy.maxBytes ||
+          typeof file.name !== "string" || !file.name || !hex256.test(file.sha256);
+      })) return null;
+      for (const file of candidates) {
+        this.#sql("INSERT INTO personal_inbound_handoff_jobs VALUES (?,?,?,?,?,?,?,?)",
+          crypto.randomUUID(), commandEventId, file.eventId, file.attachmentId, file.name, file.byteCount, file.sha256, expiresAt);
+      }
+      this.#sql("UPDATE personal_task_sources SET expires_at=MAX(expires_at,?) WHERE event_id=? AND subscription_id=?",
+        expiresAt, commandEventId, subscriptionId);
+      return this.#routedMatch(commandEventId, target, this.#inboundHandoffJobs(commandEventId), now);
+    });
+  }
+  routedInboundJob(commandEventId, grantId, subscriptionId, jobId) {
+    return this.#transaction(now => {
+      const handoff = this.#authorizedInboundHandoff(commandEventId, grantId, subscriptionId, now);
+      if (!handoff) return null;
+      const job = this.#inboundHandoffJobs(commandEventId).find(row => row.jobId === jobId && row.expiresAt > now);
+      return job ? { inbox: handoff.inbox, job: { ...job, expiresAt: Math.min(job.expiresAt, this.#state().expires_at) } } : null;
+    });
+  }
   attachmentHandoff(commandEventId, grantId, subscriptionId, verifiedFile, forTicket = false) {
     return this.#transaction((now) => {
       const state = this.#state();
@@ -7395,7 +7550,10 @@ var PersonalStore = class extends DurableObject {
       if (!this.#grantMatches(command, state, grantId) || state.mode !== "auto" || !state.replies_enabled ||
           state.subscription_id !== subscriptionId || handoff?.subscription_id !== subscriptionId ||
           !command.received || !["sending", "accepted"].includes(command.event_state)) return { outcome: "unavailable" };
-      const fixedProject = this.env.DOTBRIDGE_INBOUND_HANDOFF_TICKET?.projectLabel;
+      const policy = this.env.DOTBRIDGE_INBOUND_HANDOFF_TICKET;
+      const target = policy?.routed ? this.#inboundHandoffTarget(commandEventId, subscriptionId) : null;
+      if (policy?.routed && !target) return { outcome: "unavailable" };
+      const fixedProject = policy?.projectLabel;
       if (handoff.preceding_archives !== null) return { outcome: "unavailable" };
       if (fixedProject && handoff.quoted_attachment_id && handoff.project_label !== fixedProject) {
         return { outcome: "unavailable" };
@@ -7433,7 +7591,7 @@ var PersonalStore = class extends DurableObject {
       if (prior) {
         // Historical matches without a project label could not get a signed ticket.
         const priorProject = prior.project_label === null && typeof prior.text === "string" ? quotedAttachmentProject(prior.text) : null;
-        if (!fixedProject || handoff.project_label !== fixedProject || !priorProject || priorProject === fixedProject ||
+        if (target || !fixedProject || handoff.project_label !== fixedProject || !priorProject || priorProject === fixedProject ||
             prior.subscription_id !== subscriptionId || prior.grant_id !== grantId || prior.quoted_attachment_id !== file.attachmentId) {
           return { outcome: "unavailable" };
         }
@@ -7448,11 +7606,11 @@ var PersonalStore = class extends DurableObject {
         file.eventId, ATTACHMENT_COMMAND_WINDOW_MS)) return { outcome: "ambiguous_attachment" };
       if (!handoff.quoted_attachment_id) return { outcome: "needs_exact_reference" };
       let scope;
-      if (handoff.project_label) {
+      if (target || handoff.project_label) {
         const original = this.#event(file.eventId);
         const expiresAt = Math.min(command.payload_until, original.payload_until, state.expires_at);
         if (expiresAt <= now || (forTicket && original.event_state !== "accepted")) return { outcome: "unavailable" };
-        scope = { projectLabel: handoff.project_label, expiresAt };
+        scope = { ...(handoff.project_label && { projectLabel: handoff.project_label }), expiresAt };
       }
       if (verifiedFile !== void 0) {
         if (verifiedFile.eventId !== file.eventId || verifiedFile.attachmentId !== file.attachmentId) return { outcome: "unavailable" };
@@ -7471,8 +7629,11 @@ var PersonalStore = class extends DurableObject {
     const unavailable = { outcome: "unavailable" };
     const state = this.#state();
     const command = this.#event(commandEventId);
-    const projectLabel = this.env.DOTBRIDGE_INBOUND_HANDOFF_TICKET?.projectLabel;
-    if (!projectLabel || handoff.project_label !== projectLabel || handoff.subscription_id !== subscriptionId ||
+    const policy = this.env.DOTBRIDGE_INBOUND_HANDOFF_TICKET;
+    const projectLabel = policy?.projectLabel;
+    const selected = policy?.routed ? this.#inboundHandoffTarget(commandEventId, subscriptionId) :
+      projectLabel && handoff.project_label === projectLabel;
+    if (!selected || handoff.subscription_id !== subscriptionId ||
         !this.#grantMatches(command, state, grantId) || state.mode !== "auto" || !state.replies_enabled ||
         state.subscription_id !== subscriptionId || !command.received || !["sending", "accepted"].includes(command.event_state) ||
         command.occurred_at <= state.accept_after) return unavailable;
@@ -8311,6 +8472,16 @@ var prepareAttachmentIntakeTool = {
   name: "prepare_personal_inbound_attachment",
   description: "Arm the next new private attachment once, for an acknowledged signed owner instruction which explicitly says to send the next file to a named project's original conversation. Report ready only on success."
 };
+var matchRoutedAttachmentTool = {
+  ...matchAttachmentTool,
+  description: "Freeze the attachments and the original conversation selected in the verified native workspace for a signed owner command. Use eventId, exact outerText and native target IDs to start. Use eventId and resumeOnly to look up an already-frozen handoff.",
+  inputSchema: { ...matchAttachmentTool.inputSchema,
+    properties: { ...matchAttachmentTool.inputSchema.properties, resumeOnly: { const: true },
+      outerText: { type: "string", minLength: 1, maxLength: MAX_REFERENCE_BYTES },
+      target: { type: "object", required: ["hostId", "projectId", "threadId"], additionalProperties: false,
+        properties: { hostId: { type: "string", minLength: 1, maxLength: 128 },
+          projectId: { type: "string", minLength: 36, maxLength: 36 }, threadId: { type: "string", minLength: 36, maxLength: 36 } } } } }
+};
 var inboundHandoffTaskStages = ["program_started", "program_tools_unavailable", "source_response_unavailable", "source_resource_unavailable", "source_verification_failed", "ticket_response_unavailable", "ticket_verification_failed", "receiver_response_unavailable", "receiver_rejected", "window_expired"];
 var authorizeInboundHandoffTool = {
   ...matchAttachmentTool,
@@ -8322,6 +8493,23 @@ var authorizeInboundHandoffTool = {
   },
   annotations: { ...matchAttachmentTool.annotations, idempotentHint: false }
 };
+var authorizeRoutedInboundHandoffTool = {
+  ...authorizeInboundHandoffTool,
+  description: "Issue a fresh short ticket for one original in an already-frozen owner handoff. Use the command event ID and the job ID returned by matching.",
+  inputSchema: {
+    ...authorizeInboundHandoffTool.inputSchema,
+    properties: { ...authorizeInboundHandoffTool.inputSchema.properties, jobId: eventIdSchema },
+    required: ["eventId", "jobId"]
+  }
+};
+function advertisedAttachmentTool(tool, routed) {
+  if (!routed || tool.name !== attachmentRead) return tool;
+  const jobRead = { type: "object", required: ["eventId", "attachmentId", "commandEventId", "jobId", "offset", "expectedSha256", "rangeBytes"],
+    additionalProperties: false, properties: { eventId: eventIdSchema, attachmentId: eventIdSchema,
+      commandEventId: eventIdSchema, jobId: eventIdSchema, offset: { type: "integer", minimum: 0 },
+      expectedSha256: { type: ["string", "null"] }, rangeBytes: { type: "integer", enum: [131072, 1048576] } } };
+  return { ...tool, inputSchema: { type: "object", oneOf: [...(tool.inputSchema.oneOf ?? [tool.inputSchema]), jobRead] } };
+}
 var tools = [
   { name: receipt, description: "Acknowledge receipt of this personal message by its event ID.", properties: { eventId: eventIdSchema } },
   { name: reply, description: "Queue one logical text reply to the chat of the acknowledged event. Large owner replies are sent in ordered parts. The destination is fixed by DotBridge.", properties: { eventId: eventIdSchema, text: textSchema } }
@@ -8814,7 +9002,13 @@ async function attachmentSnapshot(env, store, grantId) {
   return snapshot;
 }
 async function matchAttachmentCall(env, store, id, args, binding, grantId, channel, preparing, ctx) {
-  if (!matchesKeys(args, ["eventId"]) || !isUuid(args.eventId)) return error(id, -32602, "Invalid attachment command event");
+  const policy = env.DOTBRIDGE_INBOUND_HANDOFF_TICKET;
+  const resumeOnly = !preparing && policy?.routed && matchesKeys(args, ["eventId", "resumeOnly"]) && args.resumeOnly === true;
+  const fresh = !preparing && policy?.routed && matchesKeys(args, ["eventId", "outerText", "target"]) &&
+    typeof args.outerText === "string" && Boolean(args.outerText.trim()) && fits(args.outerText, MAX_REFERENCE_BYTES) &&
+    inboundHandoffTarget(args.target);
+  const legacy = (preparing || !policy?.routed) && matchesKeys(args, ["eventId"]);
+  if ((!resumeOnly && !fresh && !legacy) || !isUuid(args.eventId)) return error(id, -32602, "Invalid attachment command event");
   const reply = (payload) => result(id, { structuredContent: payload, content: [{ type: "text", text: JSON.stringify(payload) }] });
   const trace = stage => {
     if (!preparing && env.DOTBRIDGE_INBOUND_HANDOFF_TICKET) ctx.waitUntil(logInboundHandoffStage(args.eventId, stage));
@@ -8827,6 +9021,34 @@ async function matchAttachmentCall(env, store, id, args, binding, grantId, chann
   }
   const subscriptionId = snapshot.subscription.id;
   if (preparing) return reply(await store.prepareAttachmentIntake(args.eventId, grantId, subscriptionId));
+  let handoff;
+  if (policy?.routed) {
+    if (await policy.bindingActive() !== true) return reply({ outcome: "unavailable" });
+    if (resumeOnly) {
+      return reply(await store.routedInboundMatch(args.eventId, grantId, subscriptionId) ?? { outcome: "unavailable" });
+    }
+    const digest = await sha256Hex2(args.eventId + "\n" + args.outerText);
+    handoff = await store.freezeInboundTarget(args.eventId, grantId, subscriptionId, digest, args.target);
+    if (!handoff) return reply({ outcome: "needs_attachment_target" });
+    const frozen = await store.routedInboundMatch(args.eventId, grantId, subscriptionId);
+    if (frozen) return reply(frozen);
+  }
+  const currentInbox = async () => handoff && await activeInboundInbox(policy, handoff.inbox) &&
+    (await attachmentSnapshot(env, store, grantId))?.subscription.id === subscriptionId;
+  const finalize = async (matched) => {
+    if (!handoff || matched?.outcome !== "matched") return reply(matched ?? { outcome: "unavailable" });
+    const candidates = [];
+    for (const { eventId, attachmentId } of matched.files ?? [matched]) {
+      const stillAuthorized = async () => await currentInbox() &&
+        await store.attachmentReadable(eventId, attachmentId, grantId, subscriptionId);
+      const file = await adapter.describeInbound({ attachmentId, binding, grantId, subscriptionId, stillAuthorized });
+      if (!file) return reply({ outcome: "unavailable" });
+      candidates.push({ ...file, eventId, attachmentId });
+    }
+    if (!await currentInbox()) return reply({ outcome: "unavailable" });
+    const finalized = await store.freezeRoutedInboundJobs(args.eventId, grantId, subscriptionId, candidates);
+    return reply(finalized ?? { outcome: "waiting_for_receipts", expiresAt: matched.expiresAt });
+  };
   const preceding = await store.precedingAttachmentHandoff(args.eventId, grantId, subscriptionId);
   if (preceding) {
     if (await env.DOTBRIDGE_INBOUND_HANDOFF_TICKET?.bindingActive() !== true || preceding.outcome === "unavailable") {
@@ -8847,7 +9069,7 @@ async function matchAttachmentCall(env, store, id, args, binding, grantId, chann
       : await store.precedingAttachmentHandoff(args.eventId, grantId, subscriptionId, preceding.files);
     if (matched?.outcome === "waiting_for_receipts") return reply({ outcome: matched.outcome, expiresAt: matched.expiresAt });
     trace(matched?.outcome === "matched" ? "match_returned" : "match_rejected");
-    return reply(matched ?? { outcome: "unavailable" });
+    return finalize(matched);
   }
   const original = await store.resolveAttachmentIntake(args.eventId, grantId, subscriptionId);
   const file = original ?? await store.attachmentHandoff(args.eventId, grantId, subscriptionId);
@@ -8862,13 +9084,28 @@ async function matchAttachmentCall(env, store, id, args, binding, grantId, chann
   const matched = original ? await store.resolveAttachmentIntake(args.eventId, grantId, subscriptionId) ?? { outcome: "unavailable" }
     : await store.attachmentHandoff(args.eventId, grantId, subscriptionId, file);
   if (original) trace(matched.outcome === "matched" ? "match_returned" : "match_rejected");
-  return reply(matched);
+  return finalize(matched);
+}
+function inboundHandoffTarget(target) {
+  return matchesKeys(target, ["hostId", "projectId", "threadId"]) &&
+    typeof target.hostId === "string" && /^[A-Za-z0-9_.:-]{1,128}(?![\s\S])/u.test(target.hostId) &&
+    hostIdentifier(target.projectId) && hostIdentifier(target.threadId);
+}
+function matchingInboundInbox(installed, inbox) {
+  return Boolean(installed && matchesKeys(inbox, ["hostId", "inboxId"]) &&
+    inbox.hostId === installed.hostId && inbox.inboxId === installed.inboxId);
+}
+async function activeInboundInbox(policy, inbox) {
+  try { return matchingInboundInbox(policy?.inbox, inbox) && await policy.bindingActive() === true; }
+  catch { return false; }
 }
 async function authorizeInboundHandoffCall(env, store, id, args, binding, grantId, ctx) {
+  const jobRequested = isRecord(args) && Object.hasOwn(args, "jobId");
   const memberRequested = isRecord(args) && Object.hasOwn(args, "originalEventId");
-  const fields = memberRequested ? ["eventId", "originalEventId"] : ["eventId"];
+  const fields = ["eventId", ...(memberRequested ? ["originalEventId"] : []), ...(jobRequested ? ["jobId"] : [])];
   const reporting = matchesKeys(args, [...fields, "diagnosticStage"]) && inboundHandoffTaskStages.includes(args.diagnosticStage);
-  if ((!reporting && !matchesKeys(args, fields)) || !isUuid(args.eventId) || memberRequested && !isUuid(args.originalEventId)) {
+  if ((!reporting && !matchesKeys(args, fields)) || !isUuid(args.eventId) || memberRequested && !isUuid(args.originalEventId) ||
+      jobRequested && !isUuid(args.jobId)) {
     return error(id, -32602, "Invalid attachment event");
   }
   const reply = (payload) => result(id, { structuredContent: payload, content: [{ type: "text", text: JSON.stringify(payload) }] });
@@ -8894,6 +9131,32 @@ async function authorizeInboundHandoffCall(env, store, id, args, binding, grantI
   const channel = snapshot && await authorizedAttachmentChannel(env, store, binding, grantId);
   if (typeof channel?.describeInbound !== "function") return denied();
   const subscriptionId = snapshot.subscription.id;
+  if ((policy.routed === true) !== jobRequested) return denied();
+  if (jobRequested) {
+    const current = await store.routedInboundJob(args.eventId, grantId, subscriptionId, args.jobId);
+    if (!current || (memberRequested && current.job.eventId !== args.originalEventId) ||
+        !await activeInboundInbox(policy, current.inbox)) return denied();
+    traceEventId = current.job.eventId;
+    if (reporting) return await logInboundHandoffStage(traceEventId, args.diagnosticStage, "task")
+      ? reply({ outcome: "diagnostic_recorded", diagnosticStage: args.diagnosticStage }) : denied();
+    traceRequest();
+    const { job, inbox } = current;
+    const stillAuthorized = async () => (await attachmentSnapshot(env, store, grantId))?.subscription.id === subscriptionId &&
+      Boolean(await store.routedInboundJob(args.eventId, grantId, subscriptionId, args.jobId)) && await activeInboundInbox(policy, inbox);
+    const file = await channel.describeInbound({ binding, grantId, subscriptionId, attachmentId: job.attachmentId, stillAuthorized });
+    if (!file || file.name !== job.name || file.sha256 !== job.sha256 || file.byteCount !== job.byteCount ||
+        !Number.isSafeInteger(file.expiresAt) || !await stillAuthorized()) return denied();
+    const { hostId, inboxId } = inbox;
+    const { eventId, attachmentId, name, byteCount, sha256, jobId } = job;
+    const issuedAt = Date.now();
+    const expiresAt = Math.min(issuedAt + policy.ttlMs, job.expiresAt, file.expiresAt);
+    if (expiresAt <= issuedAt) return denied();
+    const ticket = policy.sign({ eventId, attachmentId, hostId, inboxId,
+      name, byteCount, sha256, issuedAt, expiresAt, commandEventId: args.eventId, jobId });
+    if (!ticket) return denied();
+    trace("ticket_issued");
+    return reply({ outcome: "authorized", ticket });
+  }
   const resolveMatch = async () => {
     const live = await attachmentSnapshot(env, store, grantId);
     if (live?.subscription.id !== subscriptionId || await policy.bindingActive() !== true) return null;
@@ -9134,7 +9397,9 @@ async function taskToolCall(env,store,id,args,grantId) {
   if (!validTaskAction(args)) return error(id,-32602,"Invalid task tracking arguments");
   const textDigest = args.text ? await sha256Hex2(args.text) : null;
   const scope = await taskScope(env,store,grantId);
-  const answer = scope && await store.trackTask(scope,args,textDigest);
+  const handoff = scope && args.action === "open" && await store.inboundHandoffTarget(args.eventId, grantId, scope.sourceSubscription);
+  const verified = handoff && await activeInboundInbox(env.DOTBRIDGE_INBOUND_HANDOFF_TICKET, handoff.inbox) ? handoff : null;
+  const answer = scope && await store.trackTask(scope,args,textDigest,verified);
   if (answer?.requestId && !answer.duplicate && (args.action === "progress" || args.action === "finish")) {
     answer.delivery = await store.flushTaskNotice(scope,answer.requestId);
   }
@@ -9181,11 +9446,15 @@ async function personalRelayEligible(env, store, context) {
 async function attachmentToolCall(env, store, id, params, binding, grantId, ctx) {
   const read = params.name === attachmentRead;
   const args = params.arguments;
-  const chunk = read && matchesKeys(args, ["eventId", "attachmentId", "offset", "expectedSha256"]);
+  const policy = env.DOTBRIDGE_INBOUND_HANDOFF_TICKET;
+  const legacyChunkFields = ["eventId", "attachmentId", "offset", "expectedSha256"];
+  const routedChunk = read && policy?.routed && matchesKeys(args, [...legacyChunkFields, "commandEventId", "jobId", "rangeBytes"]);
+  const chunk = read && (routedChunk || matchesKeys(args, legacyChunkFields));
   const adapter = (!read && selectedResultChannel(env, binding)) || attachmentChannel(env, binding);
   const eventScoped = !read && typeof adapter?.sendEventAttachment === "function";
   if (read) {
     if ((!chunk && !matchesKeys(args, ["eventId", "attachmentId"])) || !isUuid(args.eventId) || !isUuid(args.attachmentId) ||
+        (routedChunk && (!isUuid(args.commandEventId) || !isUuid(args.jobId) || ![131072, 1048576].includes(args.rangeBytes))) ||
         (chunk && (!Number.isSafeInteger(args.offset) || args.offset < 0 ||
           !(args.offset === 0 && args.expectedSha256 === null ||
             typeof args.expectedSha256 === "string" && /^[a-f0-9]{64}$(?![\s\S])/u.test(args.expectedSha256))))) {
@@ -9226,14 +9495,26 @@ async function attachmentToolCall(env, store, id, params, binding, grantId, ctx)
     ? result(id, await channel.sendAttachment({ fileId: args.file.file_id, binding, grantId, stillAuthorized }))
     : unavailable();
   if (chunk && typeof channel.readAttachmentChunk !== "function") return unavailable();
-  const readable = async () => await stillAuthorized() && await store.attachmentReadable(args.eventId, args.attachmentId, grantId, subscriptionId) &&
+  const readable = routedChunk ? async () => {
+    if (!await stillAuthorized()) return false;
+    const current = await store.routedInboundJob(args.commandEventId, grantId, subscriptionId, args.jobId);
+    const job = current?.job;
+    return Boolean(job && job.eventId === args.eventId && job.attachmentId === args.attachmentId &&
+      args.offset < job.byteCount && (args.expectedSha256 === null || args.expectedSha256 === job.sha256) &&
+      await activeInboundInbox(policy, current.inbox));
+  } : async () => await stillAuthorized() && await store.attachmentReadable(args.eventId, args.attachmentId, grantId, subscriptionId) &&
     (typeof channel.matchesLease !== "function" || await channel.verifyInbound({ attachmentId: args.attachmentId, binding, grantId, subscriptionId }) === true);
   if (!await readable()) return unavailable();
   const access = { attachmentId: args.attachmentId, binding, grantId, subscriptionId, stillAuthorized: readable };
   let response;
   try {
+    if (!routedChunk && policy?.routed) {
+      const metadata = await channel.describeInbound(access);
+      if (!metadata || metadata.byteCount > 10 * 1024 * 1024) return unavailable();
+    }
     response = chunk
-      ? await channel.readAttachmentChunk({ ...access, offset: args.offset, expectedSha256: args.expectedSha256 })
+      ? await channel.readAttachmentChunk({ ...access, offset: args.offset, expectedSha256: args.expectedSha256,
+        ...(routedChunk ? { rangeBytes: args.rangeBytes } : {}) })
       : await channel.readAttachment(access);
     if (!await readable()) return unavailable();
   } catch (error2) {
@@ -9306,10 +9587,13 @@ var mcp = {
           const issuer = await buildIssuerProof(request, buildDelegation, grantId);
           return result(id, { tools: [...(replyAllowed ? tools : []), ...(proactiveReady ? proactiveTools : []),
             ...(trackingReady ? [trackTaskTool] : []),
-            ...(channel ? channel.tools.filter(tool => !selected || tool.name !== attachmentSend) : []),
-            ...(channel && env.DOTBRIDGE_ATTACHMENT_HANDOFF ? [matchAttachmentTool, prepareAttachmentIntakeTool] : []),
+            ...(channel ? channel.tools.filter(tool => !selected || tool.name !== attachmentSend)
+              .map(tool => advertisedAttachmentTool(tool, env.DOTBRIDGE_INBOUND_HANDOFF_TICKET?.routed)) : []),
+            ...(channel && env.DOTBRIDGE_ATTACHMENT_HANDOFF ? [env.DOTBRIDGE_INBOUND_HANDOFF_TICKET?.routed
+              ? matchRoutedAttachmentTool : matchAttachmentTool, prepareAttachmentIntakeTool] : []),
             ...(typeof channel?.describeInbound === "function" && env.DOTBRIDGE_INBOUND_HANDOFF_TICKET &&
-                scopes.includes(PERSONAL_SUBSCRIBE_SCOPE) ? [authorizeInboundHandoffTool] : []),
+                scopes.includes(PERSONAL_SUBSCRIBE_SCOPE) ? [env.DOTBRIDGE_INBOUND_HANDOFF_TICKET.routed
+                  ? authorizeRoutedInboundHandoffTool : authorizeInboundHandoffTool] : []),
             ...(uploadReady ? [env.DOTBRIDGE_OWNER_ATTACHMENT_SUBMIT ? bindOuterText(selectedUploadTool) : selectedUploadTool] : []),
             ...(uploadReady && env.DOTBRIDGE_XIAOZHI_CHUNK ? [selectedChunkTool] : []),
             ...(uploadReady && env.DOTBRIDGE_OWNER_ATTACHMENT_SUBMIT ? [reserveResultTool, submitResultTool].map(bindOuterText) : []),
@@ -9475,13 +9759,24 @@ async function adapterAction(env, store, binding, route, data, ctx, peerProof) {
     const grantId = snapshot?.subscription.grantId;
     const channel = snapshot && await authorizedAttachmentChannel(env, store, binding, grantId);
     if (!channel || await channel.verifyInbound({ attachmentId: data.attachmentId, binding, grantId, subscriptionId: snapshot.subscription.id }) !== true) return json({ error: "attachment_unavailable" }, 409);
+    const handoffPolicy = env.DOTBRIDGE_INBOUND_HANDOFF_TICKET;
+    let verifiedLargeOriginal = false;
+    if (handoffPolicy?.routed && classified && data.attachmentKind !== "image" && typeof channel.describeInbound === "function") {
+      const subscriptionId = snapshot.subscription.id;
+      const stillAuthorized = async () => (await attachmentSnapshot(env, store, grantId))?.subscription.id === subscriptionId &&
+        await handoffPolicy.bindingActive() === true;
+      const original = await channel.describeInbound({ attachmentId: data.attachmentId, binding, grantId, subscriptionId, stillAuthorized });
+      verifiedLargeOriginal = Boolean(Number.isSafeInteger(original?.byteCount) && original.byteCount > 10 * 1024 * 1024 &&
+        original.byteCount <= handoffPolicy.maxBytes && await stillAuthorized());
+    }
     const saved = await store.enqueue({
       messageKey: await sha256Hex2(`attachment:${data.attachmentId}`),
       attachmentId: data.attachmentId,
       attachmentKind: classified ? data.attachmentKind : void 0,
       attachmentSubscription: snapshot.subscription,
       occurredAt: data.occurredAt,
-      expectedRevision: snapshot.controls.revision
+      expectedRevision: snapshot.controls.revision,
+      verifiedLargeOriginal
     });
     if (saved.ok) ctx.waitUntil(drain(env, store, ctx).catch(() => {}));
     return json(saved, saved.ok ? 202 : 409);
@@ -9517,8 +9812,15 @@ async function adapterAction(env, store, binding, route, data, ctx, peerProof) {
       isRecord(itemReference) && Object.keys(itemReference).length === 0 && isUuid(data.attachmentReference)
       ? data.attachmentReference : null;
     const outerText = data?.message?.item_list?.[0]?.text_item?.text;
-    const quotedProject = attachmentReference && typeof outerText === "string" ? quotedAttachmentProject(outerText) : null;
-    const fixedQuoteProject = env.DOTBRIDGE_INBOUND_HANDOFF_TICKET?.projectLabel;
+    const handoffPolicy = env.DOTBRIDGE_INBOUND_HANDOFF_TICKET;
+    const naturalCounts = handoffPolicy?.routed && itemReference === void 0 && typeof outerText === "string"
+      ? routedAttachmentCounts(outerText) : null;
+    const routedAttachmentRequest = Boolean(handoffPolicy?.routed && controls.mode === "auto" && controls.repliesEnabled &&
+      probe === void 0 && isOwnerPeer(binding) && typeof outerText === "string" && fits(outerText, MAX_REFERENCE_BYTES) &&
+      (naturalCounts || attachmentReference && routedQuotedHandoff(outerText)));
+    const quotedProject = attachmentReference && typeof outerText === "string"
+      ? quotedAttachmentProject(outerText) : null;
+    const fixedQuoteProject = handoffPolicy?.projectLabel;
     const quoteProjectLabel = quotedProject === fixedQuoteProject ? quotedProject : null;
     const precedingRequest = fixedQuoteProject && itemReference === void 0 && typeof outerText === "string"
       ? precedingAttachmentRequest(outerText) : null;
@@ -9532,6 +9834,7 @@ async function adapterAction(env, store, binding, route, data, ctx, peerProof) {
       attachmentReference,
       quoteProjectLabel,
       precedingFiles,
+      routedAttachmentRequest,
       preserveAttachmentRequest: env.DOTBRIDGE_ATTACHMENT_HANDOFF === true,
       async lookupReference(scope) {
         if (scope.projectId !== null) return null;
@@ -9570,7 +9873,13 @@ async function adapterAction(env, store, binding, route, data, ctx, peerProof) {
     const resultBinding = !quoteUnavailable && selectedResultUpload(env, binding) && await liveEventAuthorizationBinding(env);
     const taskBinding = taskTrackingEnabled(env) && (resultBinding || await liveEventAuthorizationBinding(env));
     let attachmentHandoff, attachmentIntake;
-    if (env.DOTBRIDGE_ATTACHMENT_HANDOFF && isOwnerPeer(binding) && controls.mode === "auto" &&
+    if (routedAttachmentRequest) {
+      const snapshot = await attachmentSnapshot(env, store);
+      if (snapshot && await authorizedAttachmentChannel(env, store, binding, snapshot.subscription.grantId)) {
+        attachmentHandoff = { subscriptionId: snapshot.subscription.id, quotedId: attachmentReference,
+          precedingFiles: naturalCounts, pendingRoute: true };
+      }
+    } else if (env.DOTBRIDGE_ATTACHMENT_HANDOFF && isOwnerPeer(binding) && controls.mode === "auto" &&
         controls.repliesEnabled && probe === void 0 && (precedingFiles || quoteProjectLabel || attachmentHandoffText(message.text))) {
       const pairedCommand = item.ref_msg === void 0 && /^#[\p{L}\p{N}][^\s]*\s+\S/u.test(item.text_item.text);
       if (precedingFiles || (attachmentReference && (!fixedQuoteProject || quoteProjectLabel)) || pairedCommand) {

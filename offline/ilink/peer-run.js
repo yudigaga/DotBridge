@@ -572,7 +572,8 @@ export async function runPeerCli({
       };
     }
     if (service && !ownerFileBridge && environment.DOTBRIDGE_ATTACHMENT_GRAY_DIR) {
-      gray = await openAttachmentGray({ directory: environment.DOTBRIDGE_ATTACHMENT_GRAY_DIR, loadBinding: () => qrStore.load(), now });
+      gray = await openAttachmentGray({ directory: environment.DOTBRIDGE_ATTACHMENT_GRAY_DIR, loadBinding: () => qrStore.load(), now,
+        largeInbound: environment.DOTBRIDGE_ATTACHMENT_HANDOFF_V2 === '1' });
     }
     let fileBridge = ownerFileBridge;
     if (gray) {

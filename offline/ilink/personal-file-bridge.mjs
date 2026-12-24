@@ -68,7 +68,8 @@ function outboundContext(context, binding, now) {
 // Compose in the privileged Peer process. The approval reader is an independently
 // authorized native attachment adapter. A token from chat text is not that adapter.
 export function createPersonalFileBridge({
-  loadPairing, loadContext, readApprovedFile, store, transport, now = Date.now, eventArtifacts = false, selectedOriginals = false, ownerFiles = false,
+  loadPairing, loadContext, readApprovedFile, store, transport, now = Date.now, eventArtifacts = false,
+  selectedOriginals = false, ownerFiles = false, stageOriginalFile,
 }) {
   const receiving = new Set();
   const fileLimit = eventArtifacts === true ? eventArtifactBytes : maxPrivateFileBytes;
@@ -78,8 +79,9 @@ export function createPersonalFileBridge({
     let key;
     try {
       const first = paired(await loadPairing());
+      const acceptedAt = now();
       if (signal?.aborted || !first || first.pairingId !== pairingId ||
-          !eligibleInbound(message, first.binding, startedAt, now(), ownerFiles)) return { outcome: 'rejected' };
+          !eligibleInbound(message, first.binding, startedAt, acceptedAt, ownerFiles)) return { outcome: 'rejected' };
       const sourceId = incomingId(message);
       if (!sourceId) return { outcome: 'rejected' };
       const expected = eventArtifacts === true ? eventAttachment : undefined;
@@ -91,6 +93,12 @@ export function createPersonalFileBridge({
       key = reception;
       const [item] = message.item_list;
       const declaredName = item.type === 4 ? item.file_item.file_name : null;
+      if (ownerFiles && declaredName && !expected && typeof stageOriginalFile === 'function') {
+        const authorized = async () => stillPaired(first, paired(await loadPairing())) && !signal?.aborted &&
+          Boolean(eligibleInbound(message, first.binding, startedAt, acceptedAt, ownerFiles));
+        const attachment = await stageOriginalFile(item, { name: declaredName, signal, stillAuthorized: authorized });
+        return attachment ? { outcome: 'staged', attachment } : { outcome: 'rejected' };
+      }
       const bytes = await transport.download(item, { signal, expectedFileBytes: expected?.byteCount });
       if (!Buffer.isBuffer(bytes) || !stillPaired(first, paired(await loadPairing())) ||
           signal?.aborted || !eligibleInbound(message, first.binding, startedAt, now(), ownerFiles)) return { outcome: 'rejected' };

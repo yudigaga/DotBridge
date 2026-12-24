@@ -1,8 +1,10 @@
 import { writeSync } from 'node:fs';
-import { eventArtifactBytes } from '../../offline/ilink/attachment-limits.mjs';
+import { eventArtifactBytes, inboundOriginalBytes } from '../../offline/ilink/attachment-limits.mjs';
 import { batchedChunkBytes, batchedChunkEncodedChars, handoffTicketPattern,
   segmentedChunkBytes, segmentedChunkEncodedChars, validateSegmentInput } from '../attachment-handoff-format.mjs';
 import { createWindowsSegmentedTicketAction } from './wei-segmented-ticket-action.mjs';
+import { createWeiFileCheckpoint } from './wei-file-checkpoint.mjs';
+import { workspaceThreadLimits } from './wei-workspace-threads.mjs';
 
 const versions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const versionFormat = /^\d{4}-\d{2}-\d{2}$/u;
@@ -36,6 +38,10 @@ const batchedTool = {
     data: { ...segmentedTool.inputSchema.properties.data, maxLength: batchedChunkEncodedChars },
   } },
 };
+const largeBatchedTool = { ...batchedTool, inputSchema: { ...batchedTool.inputSchema, properties: {
+  ...batchedTool.inputSchema.properties,
+  offset: { ...batchedTool.inputSchema.properties.offset, maximum: inboundOriginalBytes - 1 },
+} } };
 const savedReceiptTool = {
   name: 'get_wechat_original_handoff_receipt',
   description: 'Read back the original WEI save receipt using its valid Seoul ticket. This operation never writes or receives file bytes.',
@@ -54,6 +60,21 @@ const intakeStatusTool = {
   inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
 };
+const inboxStatusTool = { ...intakeStatusTool,
+  description: 'Check whether this private WEI inbox can receive a Seoul-signed original.' };
+const workspaceThreadsTool = {
+  ...intakeStatusTool,
+  name: 'list_wechat_workspace_threads',
+  description: 'List current Codex thread metadata for exact registered Windows workspace roots on this private WEI host.',
+  inputSchema: {
+    type: 'object', required: ['workspaceRoots'], additionalProperties: false,
+    properties: {
+      workspaceRoots: { type: 'array', minItems: 1, maxItems: workspaceThreadLimits.roots,
+        items: { type: 'string', minLength: 3, maxLength: workspaceThreadLimits.path, pattern: '^[A-Za-z]:[\\\\/]' } },
+      cursor: { type: 'string', minLength: 1, maxLength: workspaceThreadLimits.cursor },
+    },
+  },
+};
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const exact = (value, keys) => record(value) && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 const requestId = value => Number.isSafeInteger(value) || (typeof value === 'string' && value.length <= 128);
@@ -67,13 +88,18 @@ function reportReceiver(stage, trace, reason) {
 export async function serveWindowsTicketMcp({
   enabled = false, hostProvider, input = process.stdin, output = process.stdout,
 } = {}) {
-  const action = enabled === true ? createWindowsSegmentedTicketAction({ ...hostProvider, enabled: true, onStage: reportReceiver }) : null;
+  const large = enabled === true && hostProvider?.inbox !== undefined;
+  const action = large ? createWeiFileCheckpoint({ ...hostProvider, onStage: reportReceiver }) :
+    enabled === true ? createWindowsSegmentedTicketAction({ ...hostProvider, enabled: true, onStage: reportReceiver }) : null;
   const readIntakeStatus = action && typeof hostProvider.readIntakeStatus === 'function'
     ? hostProvider.readIntakeStatus : null;
+  const listWorkspaceThreads = large && typeof hostProvider.listWorkspaceThreads === 'function'
+    ? hostProvider.listWorkspaceThreads : null;
   let offeredVersion;
   let negotiated;
   let initialized = false;
   let active;
+  let workspaceRequest;
   const signedRequests = new Map();
   let partial = Buffer.alloc(0);
   let closed = false;
@@ -83,14 +109,28 @@ export async function serveWindowsTicketMcp({
   }
   const result = (id, value) => emit({ id, result: value });
   const error = (id, code, message) => emit({ id, error: { code, message } });
-  const denied = id => result(id, { isError: true, content: [{ type: 'text', text: 'Private original unavailable.' }] });
+  const denied = (id, text = 'Private original unavailable.') => result(id, { isError: true, content: [{ type: 'text', text }] });
 
   function close() {
     if (closed) return;
     closed = true;
     active?.controller.abort();
+    workspaceRequest?.controller.abort();
     for (const request of signedRequests.values()) request.controller.abort();
     action?.close?.();
+  }
+
+  async function queryWorkspace(id, args) {
+    const controller = new AbortController();
+    workspaceRequest = { id, controller };
+    try {
+      const page = await listWorkspaceThreads(args, { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      if (!page) return denied(id, 'Workspace thread metadata unavailable.');
+      result(id, { structuredContent: page, content: [{ type: 'text', text: 'Workspace thread metadata listed.' }] });
+    } catch {
+      if (!controller.signal.aborted) denied(id, 'Workspace thread metadata unavailable.');
+    } finally { workspaceRequest = undefined; }
   }
 
   async function collect(id, args, invoke, resumableRequest) {
@@ -131,6 +171,7 @@ export async function serveWindowsTicketMcp({
       if (method === 'notifications/initialized' && negotiated) initialized = true;
       if (method === 'notifications/cancelled') {
         signedRequests.get(params?.requestId)?.controller.abort();
+        if (workspaceRequest?.id === params?.requestId) workspaceRequest?.controller.abort();
         if (active && params?.requestId === active.id) {
           active.controller.abort();
         }
@@ -168,8 +209,9 @@ export async function serveWindowsTicketMcp({
     }
     if (method === 'tools/list') {
       if (params?.cursor !== undefined) return error(id, -32602, 'Invalid cursor');
-      return result(id, { tools: action ? [...(readIntakeStatus ? [intakeStatusTool] : []), segmentedTool,
-        batchedTool, savedReceiptTool, progressTool] : [] });
+      return result(id, { tools: action ? [...(readIntakeStatus ? [large ? inboxStatusTool : intakeStatusTool] : []),
+        ...(large ? [largeBatchedTool] : [segmentedTool, batchedTool]), savedReceiptTool, progressTool,
+        ...(listWorkspaceThreads ? [workspaceThreadsTool] : [])] : [] });
     }
     if (method !== 'tools/call') return error(id, -32601, 'Method not found');
     if (readIntakeStatus && params?.name === intakeStatusTool.name) {
@@ -177,14 +219,24 @@ export async function serveWindowsTicketMcp({
           Object.keys(params).some(key => key !== 'name' && key !== 'arguments' && key !== '_meta')) return denied(id);
       void Promise.resolve().then(readIntakeStatus).then(
         status => status ? result(id, { structuredContent: status,
-          content: [{ type: 'text', text: 'WEI can receive an original with a valid Seoul signature for the returned project.' }] })
+          content: [{ type: 'text', text: large ? 'This private inbox can receive a Seoul-signed original.' :
+            'WEI can receive an original with a valid Seoul signature for the returned project.' }] })
           : denied(id),
         () => denied(id),
       );
       return;
     }
-    const invoke = isBatch ? action?.batch : isReceipt ? action?.receipt : isProgress ? action?.progress : action;
-    const argumentsValid = isBatch ? validateSegmentInput(params.arguments, batchedChunkBytes) : (isReceipt || isProgress)
+    if (listWorkspaceThreads && params?.name === workspaceThreadsTool.name) {
+      if (!record(params.arguments) || Object.keys(params).some(key => key !== 'name' && key !== 'arguments' && key !== '_meta')) {
+        return denied(id, 'Workspace thread metadata unavailable.');
+      }
+      if (workspaceRequest || active?.id === id || signedRequests.has(id)) return error(id, -32000, 'Workspace thread lookup busy');
+      void queryWorkspace(id, params.arguments);
+      return;
+    }
+    const invoke = isBatch ? action?.batch : isReceipt ? action?.receipt : isProgress ? action?.progress : large ? null : action;
+    const argumentsValid = isBatch ? validateSegmentInput(params.arguments, batchedChunkBytes,
+      large ? inboundOriginalBytes : eventArtifactBytes) : (isReceipt || isProgress)
       ? exact(params.arguments, ['ticket']) && typeof params.arguments.ticket === 'string' && ticketFormat.test(params.arguments.ticket)
       : params?.name === segmentedTool.name && validateSegmentInput(params.arguments);
     if (!invoke || !argumentsValid ||
@@ -193,7 +245,8 @@ export async function serveWindowsTicketMcp({
       return denied(id);
     }
     const resumableRequest = isBatch || isReceipt || isProgress;
-    if (active?.id === id || signedRequests.has(id) || (resumableRequest ? signedRequests.size >= 4 : Boolean(active))) {
+    if (active?.id === id || signedRequests.has(id) || workspaceRequest?.id === id ||
+        (resumableRequest ? signedRequests.size >= 4 : Boolean(active))) {
       if (receiverCall) reportReceiver('receiver_rejected', undefined, 'busy');
       return error(id, -32000, 'Private original action busy');
     }

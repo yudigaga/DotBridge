@@ -12,18 +12,30 @@ import { matchesKeys } from '../src/http.js';
 
 function inboundHandoffOptions(env, reader, qrStore, paired, allowBusiness) {
   const enabled = env.DOTBRIDGE_INBOUND_HANDOFF_TICKET;
-  if (enabled === undefined || enabled === '0') return undefined;
-  if (enabled !== '1' || !allowBusiness || env.DOTBRIDGE_OWNER_PROBE !== undefined || env.DOTBRIDGE_ATTACHMENT_HANDOFF !== '1') {
+  const v2 = env.DOTBRIDGE_ATTACHMENT_HANDOFF_V2;
+  if (![undefined, '0', '1'].includes(v2) || (v2 === '1') !== (enabled === '2')) {
     throw new Error('inbound_handoff_ticket_configuration_invalid');
   }
-  const config = JSON.parse(reader('inbound-handoff-ticket-config', 4096));
+  if (enabled === undefined || enabled === '0') return undefined;
+  if (!['1', '2'].includes(enabled) || !allowBusiness || env.DOTBRIDGE_OWNER_PROBE !== undefined ||
+      env.DOTBRIDGE_ATTACHMENT_HANDOFF !== '1') {
+    throw new Error('inbound_handoff_ticket_configuration_invalid');
+  }
   const bindingKey = ownerAttachmentBindingKey(paired);
+  const bindingActive = async () => ownerAttachmentBindingKey(await qrStore.load()) === bindingKey;
+  const privateKey = createPrivateKey(reader('inbound-handoff-signing-key', 4096));
+  if (enabled === '2') {
+    const installation = JSON.parse(reader('inbound-handoff-inbox', 4096));
+    if (!bindingKey || !matchesKeys(installation, ['bindingKey', 'hostId', 'inboxId']) ||
+        installation.bindingKey !== bindingKey) throw new Error('inbound_handoff_inbox_invalid');
+    const { hostId, inboxId } = installation;
+    return { privateKey, bindingActive, inbox: { hostId, inboxId } };
+  }
+  const config = JSON.parse(reader('inbound-handoff-ticket-config', 4096));
   if (!bindingKey || !matchesKeys(config, ['projectLabel', 'hostId', 'projectId', 'threadId', 'pageId', 'bindingKey']) ||
       config.bindingKey !== bindingKey) throw new Error('inbound_handoff_ticket_configuration_invalid');
   const { projectLabel, hostId, projectId, threadId, pageId } = config;
-  return { projectLabel, hostId, projectId, threadId, pageId,
-    privateKey: createPrivateKey(reader('inbound-handoff-signing-key', 4096)),
-    bindingActive: async () => ownerAttachmentBindingKey(await qrStore.load()) === bindingKey };
+  return { projectLabel, hostId, projectId, threadId, pageId, privateKey, bindingActive };
 }
 
 function buildDeliveryOptions(env, reader, bindingKey, allowBusiness) {
@@ -97,7 +109,8 @@ async function main(env) {
   }
   const tls = { key: reader('tls-key', 8192), cert: reader('tls-chain', 65536) };
   const gray = allowBusiness && env.DOTBRIDGE_OWNER_PROBE === undefined && env.DOTBRIDGE_ATTACHMENT_GRAY_DIR
-    ? await openAttachmentGray({ directory: env.DOTBRIDGE_ATTACHMENT_GRAY_DIR, loadBinding: () => qrStore.load() })
+    ? await openAttachmentGray({ directory: env.DOTBRIDGE_ATTACHMENT_GRAY_DIR, loadBinding: () => qrStore.load(),
+      largeInbound: Boolean(inboundHandoffTicket?.inbox) })
     : null;
   const app = await createStandalone({
     config: {

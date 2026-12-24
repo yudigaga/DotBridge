@@ -4,7 +4,8 @@ import { channel } from 'node:diagnostics_channel';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 import { isRecord } from '../../src/http.js';
-import { eventArtifactBytes, inlineAttachmentBytes, selectedOriginalBytes, selectedRetryBudgetMs,
+import { eventArtifactBytes, inboundOriginalBytes, inlineAttachmentBytes, largeInboundLifetimeMs,
+  selectedOriginalBytes, selectedRetryBudgetMs,
   selectedUploadAttempts, selectedUploadBudgetMs } from './attachment-limits.mjs';
 import { createCdnTcpTelemetry } from './cdn-tcp-telemetry.mjs';
 import { createOneShotSender } from './once-adapter.js';
@@ -302,7 +303,7 @@ function reportOwnerImageMetadata(payload, report) {
   else if (hint % 16 !== 0) report('image_size_hint_unaligned');
 }
 
-function incoming(item, expectedFileBytes, allowMissingImageSize, fileLimit, ownerNativeImage) {
+function incoming(item, expectedFileBytes, allowMissingImageSize, fileLimit, ownerNativeImage, largeOriginal = false) {
   if (!isRecord(item) || item.ref_msg != null || item.is_completed === false ||
       (item.type !== 4 && item.type !== 2)) fail('attachment_metadata_invalid');
   const file = item.type === 4;
@@ -316,8 +317,9 @@ function incoming(item, expectedFileBytes, allowMissingImageSize, fileLimit, own
   let cipherSize;
   if (file) {
     const declaresSize = Object.hasOwn(payload, 'len');
+    const lengthPattern = largeOriginal ? /^[1-9][0-9]{0,8}(?![\s\S])/u : /^[1-9][0-9]{0,7}$/u;
     if (!filename(payload.file_name) ||
-        (declaresSize && (typeof payload.len !== 'string' || !/^[1-9][0-9]{0,7}$/u.test(payload.len))) ||
+        (declaresSize && (typeof payload.len !== 'string' || !lengthPattern.test(payload.len))) ||
         (payload.md5 !== undefined && (typeof payload.md5 !== 'string' || !hexKey.test(payload.md5)))) {
       fail('attachment_metadata_invalid');
     }
@@ -362,7 +364,7 @@ function discard(response) {
   void response?.body?.cancel().catch(() => {});
 }
 
-async function boundedBody(response, signal, max, length) {
+async function readBoundedBody(response, signal, max, length, consume) {
   const reportedLength = response.headers.get('content-length');
   const encoding = response.headers.get('content-encoding');
   const invalidEncoding = encoding && encoding !== 'identity';
@@ -373,7 +375,6 @@ async function boundedBody(response, signal, max, length) {
     fail('attachment_response_invalid', invalidEncoding ? 'download_response_encoding'
       : invalidLength ? 'download_response_length' : 'download_response_body');
   }
-  const bytes = Buffer.alloc(max);
   const reader = response.body.getReader();
   const cancel = () => { void reader.cancel().catch(() => {}); };
   signal.addEventListener('abort', cancel, { once: true });
@@ -386,11 +387,11 @@ async function boundedBody(response, signal, max, length) {
       if (done) break;
       if (!(value instanceof Uint8Array)) fail('attachment_response_invalid', 'download_response_body');
       if (used + value.byteLength > max) fail('attachment_response_invalid', 'download_response_length');
-      bytes.set(value, used);
+      await consume(value, used);
       used += value.byteLength;
     }
     if (length !== undefined && used !== length) fail('attachment_integrity_failed', 'download_response_length');
-    return bytes.subarray(0, used);
+    return used;
   } catch (error) {
     cancel();
     throw error;
@@ -398,6 +399,28 @@ async function boundedBody(response, signal, max, length) {
     signal.removeEventListener('abort', cancel);
     reader.releaseLock();
   }
+}
+
+async function boundedBody(response, signal, max, length) {
+  let bytes;
+  const used = await readBoundedBody(response, signal, max, length, (value, offset) => {
+    bytes ??= Buffer.alloc(max);
+    bytes.set(value, offset);
+  });
+  return bytes?.subarray(0, used) ?? Buffer.alloc(0);
+}
+
+function downloadFailure(error, deadline, bounded) {
+  const recognized = error instanceof AttachmentTransportError;
+  const failure = recognized ? error : new AttachmentTransportError('attachment_download_unavailable');
+  let outcome = recognized
+    ? failureDetails.get(failure) ?? downloadCategories.get(failure.message) ?? 'download_failed'
+    : bounded ? 'download_network_failed' : 'download_failed';
+  if (bounded?.aborted) {
+    outcome = deadline.aborted && bounded.reason === deadline.reason ? 'download_timeout' : 'download_cancelled';
+  }
+  downloadOutcomes.set(failure, outcome);
+  return failure;
 }
 
 export function createIlinkFileTransport({ request, eventArtifacts = false, selectedOriginals = false } = {}) {
@@ -451,16 +474,51 @@ export function createIlinkFileTransport({ request, eventArtifacts = false, sele
       }
       return bytes;
     } catch (error) {
-      const recognized = error instanceof AttachmentTransportError;
-      const failure = recognized ? error : new AttachmentTransportError('attachment_download_unavailable');
-      let outcome = recognized
-        ? failureDetails.get(failure) ?? downloadCategories.get(failure.message) ?? 'download_failed'
-        : bounded ? 'download_network_failed' : 'download_failed';
-      if (bounded?.aborted) {
-        outcome = deadline.aborted && bounded.reason === deadline.reason ? 'download_timeout' : 'download_cancelled';
+      throw downloadFailure(error, deadline, bounded);
+    }
+  }
+
+  // The caller writes only into a private, unpublished staging file until this resolves.
+  async function downloadOriginalFile(item, { signal, expectedFileBytes, write } = {}) {
+    let deadline;
+    let bounded;
+    try {
+      if (item?.type !== 4 || typeof write !== 'function' || !Number.isSafeInteger(expectedFileBytes) ||
+          expectedFileBytes <= eventArtifactBytes || expectedFileBytes > inboundOriginalBytes) {
+        fail('attachment_metadata_invalid');
       }
-      downloadOutcomes.set(failure, outcome);
-      throw failure;
+      const { url, key, size, cipherSize, expectedMd5 } = incoming(item, expectedFileBytes, false,
+        inboundOriginalBytes, false, true);
+      if (size !== expectedFileBytes) fail('attachment_integrity_failed');
+      deadline = AbortSignal.timeout(Math.min(largeInboundLifetimeMs, 30_000 + Math.ceil(size / 32)));
+      bounded = signal ? AbortSignal.any([signal, deadline]) : deadline;
+      const response = await exactRequest(url, { method: 'GET', signal: bounded });
+      const decipher = createDecipheriv('aes-128-ecb', key, null);
+      const digest = expectedMd5 ? createHash('md5') : null;
+      let plainBytes = 0;
+      async function store(bytes) {
+        try {
+          if (plainBytes + bytes.length > size) fail('attachment_integrity_failed');
+          if (!bytes.length) return;
+          digest?.update(bytes);
+          await write(bytes);
+          bounded.throwIfAborted();
+          plainBytes += bytes.length;
+        } finally { bytes.fill(0); }
+      }
+      await readBoundedBody(response, bounded, cipherSize, cipherSize, async value => {
+        for (let offset = 0; offset < value.byteLength; offset += uploadChunkBytes) {
+          await store(decipher.update(value.subarray(offset, offset + uploadChunkBytes)));
+        }
+      });
+      let tail;
+      try { tail = decipher.final(); }
+      catch { fail('attachment_integrity_failed', 'download_decrypt_failed'); }
+      await store(tail);
+      if (plainBytes !== size || (digest && digest.digest('hex') !== expectedMd5)) fail('attachment_integrity_failed');
+      return plainBytes;
+    } catch (error) {
+      throw downloadFailure(error, deadline, bounded);
     }
   }
 
@@ -698,6 +756,7 @@ export function createIlinkFileTransport({ request, eventArtifacts = false, sele
 
   return {
     download,
+    downloadOriginalFile,
     sendFile: (delivery) => sendMedia(delivery, false),
     sendImage: (delivery) => sendMedia(delivery, true),
   };

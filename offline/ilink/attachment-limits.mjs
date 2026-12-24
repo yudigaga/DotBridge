@@ -1,5 +1,7 @@
 export const inlineAttachmentBytes = 8 * 1024 * 1024;
 export const eventArtifactBytes = 10 * 1024 * 1024;
+export const inboundOriginalBytes = 100 * 1024 * 1024;
+export const largeInboundLifetimeMs = 60 * 60_000;
 export const selectedOriginalBytes = 100 * 1024 * 1024;
 export const attachmentChunkBytes = 128 * 1024;
 

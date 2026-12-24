@@ -4,15 +4,20 @@ import { lstat, open, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep, win32 } from 'node:path';
 import { promisify } from 'node:util';
 import { batchedChunkBytes } from '../attachment-handoff-format.mjs';
+import { inboundOriginalBytes } from '../../offline/ilink/attachment-limits.mjs';
+import { isInboundHandoffInbox } from '../../runtime/inbound-handoff-ticket.mjs';
 import { matchesKeys } from '../../src/http.js';
 import { serveWindowsTicketMcp } from './wei-ticket-mcp.mjs';
+import { createWeiWorkspaceThreadLookup, normalizeCodexAppServerExecutable } from './wei-workspace-threads.mjs';
 
 const run = promisify(execFile);
 const routeFields = ['hostId', 'projectId', 'threadId'];
-const configurationFields = ['privateRoot', 'receivedDirectory', 'publicKeyFile', 'publicKeySha256',
-  'ownerSid', 'target', 'pageId'];
+const baseFields = ['privateRoot', 'receivedDirectory', 'publicKeyFile', 'publicKeySha256', 'ownerSid'];
+const configurationFields = [...baseFields, 'target', 'pageId'];
+const configurationFieldsV2 = [...baseFields, 'mode', 'hostId', 'inboxId'];
 const drivePath = value => typeof value === 'string' && /^[A-Za-z]:[\\/]/u.test(value) && win32.isAbsolute(value);
 const identifier = value => typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,128}(?![\s\S])/u.test(value);
+const page = value => typeof value === 'string' && /^page_[a-f0-9]{32}(?![\s\S])/u.test(value);
 const maxConfigBytes = 8192;
 const spkiBytes = 44;
 
@@ -46,12 +51,19 @@ if (![IO.Directory]::GetAccessControl($root).AreAccessRulesProtected) { exit 1 }
 `;
 
 export function parseWeiReceiverConfig(value) {
-  if (!matchesKeys(value, configurationFields) ||
+  const large = value?.mode === 'signed-original-v2';
+  const fields = large ? configurationFieldsV2 : configurationFields;
+  const withExecutable = value && Object.hasOwn(value, 'appServerExecutable');
+  if (!matchesKeys(value, withExecutable ? [...fields, 'appServerExecutable'] : fields) ||
+      (withExecutable && !normalizeCodexAppServerExecutable(value.appServerExecutable)) ||
       ![value.privateRoot, value.receivedDirectory, value.publicKeyFile].every(drivePath) ||
       typeof value.publicKeySha256 !== 'string' || !/^[a-f0-9]{64}(?![\s\S])/u.test(value.publicKeySha256) ||
-      typeof value.ownerSid !== 'string' || !/^S-1-[0-9]+(?:-[0-9]+){1,15}(?![\s\S])/u.test(value.ownerSid) ||
-      !matchesKeys(value.target, routeFields) || !routeFields.every(field => identifier(value.target[field])) ||
-      typeof value.pageId !== 'string' || !/^page_[a-f0-9]{32}(?![\s\S])/u.test(value.pageId)) return null;
+      typeof value.ownerSid !== 'string' || !/^S-1-[0-9]+(?:-[0-9]+){1,15}(?![\s\S])/u.test(value.ownerSid)) return null;
+  if (large) {
+    return isInboundHandoffInbox({ hostId: value.hostId, inboxId: value.inboxId }) ? Object.freeze({ ...value }) : null;
+  }
+  if (!matchesKeys(value.target, routeFields) || !routeFields.every(field => identifier(value.target[field])) ||
+      !page(value.pageId)) return null;
   return Object.freeze({ ...value, target: Object.freeze({ ...value.target }) });
 }
 
@@ -120,8 +132,10 @@ export async function loadWeiReceiverHost(path) {
   if (process.platform !== 'win32' || !drivePath(path)) return null;
   try {
     const configFile = resolve(path);
+    const parseSource = source => source && parseWeiReceiverConfig(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(source)));
     const source = await boundedFile(configFile, maxConfigBytes);
-    const value = source && parseWeiReceiverConfig(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(source)));
+    const value = parseSource(source);
+    const large = value?.mode === 'signed-original-v2';
     if (!value) return null;
     const config = { ...value, privateRoot: resolve(value.privateRoot), receivedDirectory: resolve(value.receivedDirectory),
       publicKeyFile: resolve(value.publicKeyFile) };
@@ -133,6 +147,30 @@ export async function loadWeiReceiverHost(path) {
     if (bytes?.length !== spkiBytes || createHash('sha256').update(bytes).digest('hex') !== config.publicKeySha256) return null;
     const publicKey = createPublicKey({ key: bytes, format: 'der', type: 'spki' });
     if (publicKey.asymmetricKeyType !== 'ed25519') return null;
+    if (large) {
+      const inbox = Object.freeze({ hostId: value.hostId, inboxId: value.inboxId });
+      async function inboxActive() {
+        try {
+          const current = parseSource(await boundedFile(configFile, maxConfigBytes));
+          return Boolean(current && [...configurationFieldsV2, 'appServerExecutable'].every(field => current[field] === value[field]));
+        } catch { return false; }
+      }
+      const listWorkspaceThreads = value.appServerExecutable && await createWeiWorkspaceThreadLookup({
+        executable: value.appServerExecutable, hostId: inbox.hostId,
+        async verifyConfiguration({ signal }) {
+          return await verifyPrivateDirectory(directory, { signal }) && await inboxActive();
+        },
+      });
+      return {
+        directory, publicKey, verifyPrivateDirectory, inbox, inboxActive,
+        ...(listWorkspaceThreads && { listWorkspaceThreads }),
+        async readIntakeStatus() {
+          if (!await verifyPrivateDirectory(directory) || !await inboxActive()) return null;
+          return { outcome: 'ready_for_signed_original', mode: 'seoul_signed_original', ...inbox,
+            maxBytes: inboundOriginalBytes, batchBytes: batchedChunkBytes, resumable: true };
+        },
+      };
+    }
     return {
       target, pageId, directory, publicKey, verifyPrivateDirectory,
       async readIntakeStatus() {

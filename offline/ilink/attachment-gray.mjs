@@ -4,7 +4,7 @@ import { isAbsolute, join, resolve } from 'node:path';
 
 import { isRecord, isUuid, matchesKeys } from '../../src/http.js';
 import { ownerPeerBinding } from '../../wechat/scope.js';
-import { attachmentChunkBytes, eventArtifactBytes, inlineAttachmentBytes } from './attachment-limits.mjs';
+import { attachmentChunkBytes, eventArtifactBytes, inboundOriginalBytes, inlineAttachmentBytes } from './attachment-limits.mjs';
 import { readTool } from './dot-private-attachments.mjs';
 import { attachmentDownloadOutcome, createIlinkFileTransport } from './file-transport.mjs';
 import { createPersonalFileBridge, ownerAttachmentBindingKey } from './personal-file-bridge.mjs';
@@ -17,6 +17,7 @@ const windowOptions = ['directImage', 'documentFiles'];
 const sameWindowFields = [...windowFields, ...windowOptions, 'ownerFiles'];
 const windowLimitMs = 10 * 60_000;
 const markerLimit = 512;
+const largeRangeBytes = 1024 * 1024;
 const observedOutcomes = new Set(['poll_ok', 'poll_failed', 'unsupported_envelope', 'envelope_time_rejected']);
 const diagnosticWindowLimit = 8;
 const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -109,7 +110,7 @@ function windowKey(window) {
   return digest(JSON.stringify(identity));
 }
 
-function selectAttachment(message, window) {
+function selectAttachment(message, window, largeInbound) {
   const items = message?.item_list;
   if (!Array.isArray(items) || items.length !== 1) return { failure: 'unsupported_envelope' };
   if (window?.ownerFiles) {
@@ -128,8 +129,9 @@ function selectAttachment(message, window) {
   if (!(window?.ownerFiles || window?.documentFiles) || !documentMimeType(file?.file_name, window.ownerFiles)) {
     return { failure: 'file_name_mismatch' };
   }
-  if (typeof file.len !== 'string' || !/^[1-9][0-9]{0,7}$(?![\s\S])/u.test(file.len) ||
-      Number(file.len) > eventArtifactBytes) return { failure: 'declared_size_mismatch' };
+  const capacity = largeInbound && window.ownerFiles ? inboundOriginalBytes : eventArtifactBytes;
+  if (typeof file.len !== 'string' || !/^[1-9][0-9]{0,8}(?![\s\S])/u.test(file.len) ||
+      Number(file.len) > capacity) return { failure: 'declared_size_mismatch' };
   return { document: { name: file.file_name, byteCount: Number(file.len) } };
 }
 
@@ -140,8 +142,9 @@ function sourceId(message) {
     BigInt(id) <= 18446744073709551615n ? id : null;
 }
 
-export function openAttachmentGray({ directory, loadBinding, now = Date.now } = {}) {
+export function openAttachmentGray({ directory, loadBinding, now = Date.now, largeInbound = false } = {}) {
   let store;
+  const capacity = largeInbound === true ? inboundOriginalBytes : eventArtifactBytes;
   try {
     if (typeof loadBinding !== 'function' || typeof now !== 'function' || !privateDirectory(directory)) return null;
     store = openPrivateFileStore(directory, { now, eventArtifacts: true });
@@ -181,14 +184,17 @@ export function openAttachmentGray({ directory, loadBinding, now = Date.now } = 
     return current.window;
   }
 
-  function staged(window, attachmentId, metadataOnly = false) {
+  function staged(window, attachmentId, metadataOnly = false, range) {
     if (!isUuid(attachmentId) || attachmentId.length !== 36 || !sameWindow(window, marker())) return null;
     const selection = { id: attachmentId, direction: 'inbound', bindingKey: windowKey(window), ownerFile: window.ownerFiles === true };
-    const file = metadataOnly ? store.peekMetadata(selection) : store.peek(selection);
+    const spool = window.ownerFiles && largeInbound === true ? store.openOwnerOriginals() : null;
+    const onDisk = Boolean(spool?.has(selection));
+    const file = onDisk ? spool.read(selection, range?.offset, range?.bytes)
+      : metadataOnly ? store.peekMetadata(selection) : store.peek(selection);
     if (!file || !sameWindow(window, marker())) return null;
     if (window.ownerFiles) {
       const mimeType = documentMimeType(file.name, true);
-      return mimeType && file.byteCount <= eventArtifactBytes ? { ...file, mimeType, chunkOnly: true } : null;
+      return mimeType && file.byteCount <= capacity ? { ...file, mimeType, chunkOnly: true, partialRange: onDisk } : null;
     }
     const directImageMime = window.directImage === true && directImages.get(file.name);
     if (directImageMime) return file.byteCount <= inlineAttachmentBytes ? { ...file, mimeType: directImageMime } : null;
@@ -199,11 +205,11 @@ export function openAttachmentGray({ directory, loadBinding, now = Date.now } = 
     return mimeType ? { ...file, mimeType, chunkOnly: true } : null;
   }
 
-  async function readAuthorized(args) {
+  async function readAuthorized(args, range) {
     const window = await permit(args);
     if (!window || typeof args.stillAuthorized !== 'function' || await args.stillAuthorized() !== true ||
         !sameWindow(window, await permit(args))) return null;
-    return staged(window, args.attachmentId);
+    return staged(window, args.attachmentId, false, range);
   }
 
   function createIntake({ request, publish, emit, pairingKey, classifyAttachment = false } = {}) {
@@ -242,7 +248,7 @@ export function openAttachmentGray({ directory, loadBinding, now = Date.now } = 
       async receive(message, context) {
         const reportIngress = outcome => context?.ingressDiagnostic?.('attachment', outcome);
         const current = await snapshot();
-        const { fixture, directImage, document, failure } = selectAttachment(message, current?.window);
+        const { fixture, directImage, document, failure } = selectAttachment(message, current?.window, largeInbound === true);
         const originalId = sourceId(message);
         if ((!fixture && !directImage && !document) || !originalId || context?.signal?.aborted) {
           if (diagnosticsEnabled) reportForSource(failure ?? 'source_rejected', current, message, context);
@@ -282,7 +288,28 @@ export function openAttachmentGray({ directory, loadBinding, now = Date.now } = 
         let stageFailure;
         try {
           const privateRef = { id: attachmentId, bindingKey: windowKey(window), direction: 'inbound' };
+          const spool = window.ownerFiles && largeInbound === true ? store.openOwnerOriginals() : null;
+          const stageOriginalFile = spool && document?.byteCount > eventArtifactBytes
+            ? async (item, { name, signal, stillAuthorized }) => spool.stage(privateRef, {
+                name, byteCount: document.byteCount, stillAuthorized,
+                async writeOriginal(write) {
+                  reportIngress('download_started');
+                  try {
+                    const count = await transport.downloadOriginalFile(item, {
+                      signal, expectedFileBytes: document.byteCount, write,
+                    });
+                    downloaded = true;
+                    reportIngress('download_complete');
+                    return count;
+                  } catch (error) {
+                    stageFailure = attachmentDownloadOutcome(error);
+                    throw error;
+                  }
+                },
+              })
+            : undefined;
           const bridge = createPersonalFileBridge({ now, eventArtifacts: Boolean(document), ownerFiles: window.ownerFiles === true,
+            stageOriginalFile,
             transport: {
               async download(item, options) {
                 if (directImage && !window.ownerFiles && store.hasDirectImage({ bindingKey: privateRef.bindingKey })) {
@@ -307,7 +334,7 @@ export function openAttachmentGray({ directory, loadBinding, now = Date.now } = 
             },
             loadPairing: currentPairing,
             store: {
-              has: () => store.has(privateRef),
+              has: () => store.has(privateRef) || Boolean(spool?.has(privateRef)),
               park: ({ name, bytes }) => {
                 if (!sameWindow(window, marker()) || context?.signal?.aborted) return null;
                 if (directImage) {
@@ -380,7 +407,7 @@ export function openAttachmentGray({ directory, loadBinding, now = Date.now } = 
           ...read.inputSchema,
           properties: {
             ...read.inputSchema.properties,
-            offset: { type: 'integer', minimum: 0, maximum: eventArtifactBytes - 1 },
+            offset: { type: 'integer', minimum: 0, maximum: capacity - 1 },
             expectedSha256: { type: ['string', 'null'], pattern: '^[0-9a-f]{64}$' },
           },
         },
@@ -429,17 +456,19 @@ export function openAttachmentGray({ directory, loadBinding, now = Date.now } = 
       },
       async readAttachmentChunk(args) {
         try {
-          const { attachmentId, offset, expectedSha256 } = args ?? {};
+          const { attachmentId, offset, expectedSha256, rangeBytes = attachmentChunkBytes } = args ?? {};
           if (!Number.isSafeInteger(offset) || offset < 0 ||
+              (rangeBytes !== attachmentChunkBytes && (largeInbound !== true || rangeBytes !== largeRangeBytes)) ||
               (expectedSha256 === null ? offset !== 0 : typeof expectedSha256 !== 'string')) return unavailable();
-          const file = await readAuthorized(args);
+          const file = await readAuthorized(args, { offset, bytes: rangeBytes });
           if (!file || offset >= file.byteCount || (expectedSha256 !== null && expectedSha256 !== file.sha256)) return unavailable();
           const { name, sha256, byteCount, mimeType, bytes } = file;
-          const end = Math.min(offset + attachmentChunkBytes, byteCount);
+          const end = Math.min(offset + rangeBytes, byteCount);
+          const chunk = file.partialRange ? bytes : bytes.subarray(offset, end);
           return {
             structuredContent: { attachmentId, name, sha256, byteCount, mimeType, offset, nextOffset: end === byteCount ? null : end },
             content: [{ type: 'resource', resource: { uri: 'urn:dotbridge:private-attachment:' + attachmentId + '#' + offset,
-              mimeType: 'application/octet-stream', blob: bytes.subarray(offset, end).toString('base64') } }],
+              mimeType: 'application/octet-stream', blob: chunk.toString('base64') } }],
           };
         } catch { return unavailable(); }
       },
