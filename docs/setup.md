@@ -4,7 +4,7 @@
 
 ## 1. 准备环境和配对
 
-- 安装 Node.js 24.12 或以上。运行进程使用 Node.js 内建模块。运行合成测试还需要 OpenSSL。
+- 安装 Node.js 24.12 或以上。ZIP 日志预览依赖 `fflate`，运行合成测试还需要 OpenSSL。
 - 准备一个自己控制的 HTTPS 域名和对应的 PEM 私钥及证书链。对外使用标准 443 端口。`DOTBRIDGE_PUBLIC_ORIGIN` 填完整来源，例如 `https://bridge.example.invalid`，不带路径或末尾斜杠。
 - 准备支持远程 MCP 和 OAuth 的接入端，记录它给出的**完整 OAuth 回调 URI**。微信到 dot 的自动转发还需要接入端支持 `events/subscribe` 签名 webhook。
 - 先通过宿主可信的 iLink 授权流程完成本人 ClawBot 私聊配对。源码提供配对记录的读取和持久化接口，首次扫码由宿主完成。API 与 Peer 指向同一个 `DOTBRIDGE_ILINK_STATE_PARENT`。该父目录须归运行用户所有。宿主可通过[配对存储接口](../offline/ilink/credential-store.js)保存经授权获得的配对记录，接口会创建权限 `0700` 的配对子目录和 `0600` 的记录文件。API 缺少有效配对会停止启动。
@@ -14,6 +14,7 @@
 ```bash
 git clone --config core.autocrlf=false https://github.com/yudigaga/DotBridge.git
 cd DotBridge
+npm ci
 npm test
 ```
 

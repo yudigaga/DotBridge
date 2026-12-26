@@ -107,6 +107,6 @@ flowchart TD
 
 ## 本地验证
 
-使用 Node.js 24.12 或以上和 OpenSSL，在源码目录运行 `npm test`。测试使用本地 TLS、临时 SQLite 和合成收发，覆盖 OAuth、订阅、回执、引用、防重、分段和主动派发。
+使用 Node.js 24.12 或以上和 OpenSSL，在源码目录先运行 `npm ci` 安装依赖，再运行 `npm test`。测试使用本地 TLS、临时 SQLite 和合成收发，覆盖 OAuth、订阅、回执、引用、防重、分段和主动派发。
 
 点桥源码采用 [MIT 许可证](LICENSE)。依赖许可见[第三方声明](THIRD_PARTY_NOTICES.md)。
