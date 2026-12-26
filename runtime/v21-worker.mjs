@@ -8504,11 +8504,12 @@ var authorizeRoutedInboundHandoffTool = {
 };
 function advertisedAttachmentTool(tool, routed) {
   if (!routed || tool.name !== attachmentRead) return tool;
-  const jobRead = { type: "object", required: ["eventId", "attachmentId", "commandEventId", "jobId", "offset", "expectedSha256", "rangeBytes"],
-    additionalProperties: false, properties: { eventId: eventIdSchema, attachmentId: eventIdSchema,
-      commandEventId: eventIdSchema, jobId: eventIdSchema, offset: { type: "integer", minimum: 0 },
-      expectedSha256: { type: ["string", "null"] }, rangeBytes: { type: "integer", enum: [131072, 1048576] } } };
-  return { ...tool, inputSchema: { type: "object", oneOf: [...(tool.inputSchema.oneOf ?? [tool.inputSchema]), jobRead] } };
+  return { ...tool, inputSchema: {
+    type: "object", required: ["eventId", "attachmentId"], additionalProperties: false,
+    properties: { eventId: eventIdSchema, attachmentId: eventIdSchema,
+      offset: { type: "integer", minimum: 0 }, expectedSha256: { type: ["string", "null"], pattern: "^[a-f0-9]{64}$" },
+      commandEventId: eventIdSchema, jobId: eventIdSchema, rangeBytes: { type: "integer", enum: [131072, 1048576] } },
+  } };
 }
 var tools = [
   { name: receipt, description: "Acknowledge receipt of this personal message by its event ID.", properties: { eventId: eventIdSchema } },

@@ -31,6 +31,14 @@ test('a signed group command pins its exact native target and an inbox ticket co
       async describeInbound(args) { return await args.stillAuthorized() ? files.get(args.attachmentId) : null; },
     }),
   });
+  const { result: { tools } } = await fixture.rpc('tools/list', {});
+  const { inputSchema } = tools.find(tool => tool.name === 'read_personal_attachment');
+  assert.deepEqual(Object.keys(inputSchema).sort(), ['additionalProperties', 'properties', 'required', 'type']);
+  assert.deepEqual(inputSchema.required, ['eventId', 'attachmentId']);
+  assert.equal(inputSchema.additionalProperties, false);
+  assert.deepEqual(Object.keys(inputSchema.properties).sort(),
+    ['attachmentId', 'commandEventId', 'eventId', 'expectedSha256', 'jobId', 'offset', 'rangeBytes']);
+  assert.deepEqual(inputSchema.properties.rangeBytes.enum, [128 * 1024, 1024 * 1024]);
   const call = async (name, args) => (await fixture.rpc('tools/call', { name, arguments: args })).result.structuredContent;
   const expected = [];
   for (const [name, kind] of [['fixture.zip', 'archive'], ['fixture.png', 'image']]) {
@@ -157,6 +165,9 @@ test('signed natural quote streams 100 MiB after restart and event expiry, and r
   assert.ok(claims.expiresAt - claims.issuedAt <= 90_000);
   const read = { eventId, attachmentId, commandEventId, jobId: matched.jobId, offset: inboundOriginalBytes - batch.length,
     expectedSha256: file.sha256, rangeBytes: batch.length };
+  const { jobId, ...incompleteRead } = read;
+  const rejectedRead = await fixture.rpc('tools/call', { name: 'read_personal_attachment', arguments: incompleteRead });
+  assert.equal(rejectedRead.error.code, -32602);
   const returned = await call('read_personal_attachment', read);
   assert.equal(returned.structuredContent.nextOffset, null);
   assert.deepEqual(Buffer.from(returned.content[0].resource.blob, 'base64'), batch);
