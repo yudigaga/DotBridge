@@ -1,34 +1,10 @@
-const targetFields = ['hostId', 'projectId', 'threadId', 'pageId'];
 const destinationFields = ['hostId', 'projectId', 'threadId'];
-const routeFields = ['routeId', 'routeRevision', 'projectLabel', ...targetFields];
 const identifier = value => typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,128}(?![\s\S])/u.test(value);
 const label = value => typeof value === 'string' && value === value.trim() && value.length > 0 &&
   value.length <= 120 && !/[\p{C}\p{Zl}\p{Zp}]/u.test(value);
 const key = value => value.normalize('NFKC').toLowerCase();
 const matchesKeys = (value, keys) => value && typeof value === 'object' && !Array.isArray(value) &&
   Object.keys(value).length === keys.length && keys.every(field => Object.hasOwn(value, field));
-
-export function canonicalInboundRoute(value) {
-  if (!matchesKeys(value, routeFields) || !label(value.projectLabel) ||
-      !['routeId', 'routeRevision', 'hostId', 'projectId', 'threadId'].every(field => identifier(value[field])) ||
-      typeof value.pageId !== 'string' || !/^page_[a-f0-9]{32}(?![\s\S])/u.test(value.pageId)) return null;
-  return Object.freeze(Object.fromEntries(routeFields.map(field => [field, value[field]])));
-}
-
-function directoryEntries(entries) {
-  if (!Array.isArray(entries) || entries.length > 512) throw new Error('Invalid inbound route directory');
-  const directory = new Map();
-  for (const entry of entries) {
-    if (!matchesKeys(entry, [...routeFields, 'projectAliases', 'threadAliases']) ||
-        ![entry.projectAliases, entry.threadAliases].every(aliases => Array.isArray(aliases) &&
-          aliases.length <= 16 && aliases.every(label))) throw new Error('Invalid inbound route directory entry');
-    const route = canonicalInboundRoute(Object.fromEntries(routeFields.map(field => [field, entry[field]])));
-    if (!route || directory.has(route.routeId)) throw new Error('Duplicate or invalid inbound route');
-    directory.set(route.routeId, { route, projectAliases: [route.projectLabel, ...entry.projectAliases],
-      threadAliases: entry.threadAliases });
-  }
-  return directory;
-}
 
 function mentions(text, name) {
   const alias = key(name);
@@ -138,36 +114,4 @@ export function discoverAttachmentDestination(text, projects, threads) {
   const inProject = members.filter(row => row.owner === project);
   return inProject.length === 1 ? { outcome: 'selected', target: inProject[0].destination }
     : { outcome: inProject.length > 1 ? 'ambiguous_destination' : 'unavailable' };
-}
-
-// The installer supplies a private owner-scoped directory. The command can select
-// a current entry but can never create a destination or supply its IDs.
-export function createInboundRouteDirectory(loadRoutes) {
-  if (typeof loadRoutes !== 'function') throw new TypeError('A trusted inbound route directory is required');
-  return Object.freeze({
-    async resolveRoute(text) {
-      if (typeof text !== 'string' || !text.trim()) return null;
-      const instruction = text.replace(/^\s*#传送门[\s，,：:。；;、！!？?]+/u, '');
-      const normalized = key(instruction);
-      const explicit = /^#([\p{L}\p{N}][\p{L}\p{M}\p{N}_().（）-]{0,119})[\s，,：:。；;、！!？?]/u.exec(instruction)?.[1];
-      const entries = [...directoryEntries(await loadRoutes()).values()];
-      const projects = entries.filter(entry => entry.projectAliases.some(alias =>
-        explicit ? key(alias) === key(explicit) : mentions(normalized, alias)));
-      if ((explicit && !projects.length) || new Set(projects.map(entry => entry.route.projectId)).size > 1) return null;
-      const withinProject = projects.length > 0 || explicit ? projects : entries;
-      const matchedAliases = entry => entry.threadAliases.filter(alias => mentions(normalized, alias)).map(key);
-      const namedThreads = withinProject.filter(entry => matchedAliases(entry).length > 0);
-      if (projects.length) {
-        const threadAliases = new Set(namedThreads.flatMap(matchedAliases));
-        if (entries.some(entry => matchedAliases(entry).some(alias => !threadAliases.has(alias)))) return null;
-      }
-      const candidates = namedThreads.length > 0 ? namedThreads : projects;
-      return candidates.length === 1 ? candidates[0].route : null;
-    },
-    async routeActive(route) {
-      const pinned = canonicalInboundRoute(route);
-      const current = pinned && directoryEntries(await loadRoutes()).get(pinned.routeId)?.route;
-      return Boolean(current && routeFields.every(field => current[field] === pinned[field]));
-    },
-  });
 }
