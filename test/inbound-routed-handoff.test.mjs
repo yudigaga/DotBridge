@@ -235,11 +235,11 @@ test('signed natural quote streams 100 MiB after restart and event expiry, and r
   assert.equal(reads.length, readsBeforeRevocation);
 });
 
-test('one watch opens for the frozen command, target and original after payload expiry and survives restart', async t => {
+test('a frozen job survives continuous lease renewal and one watch opens after payload expiry and restart', async t => {
   const { PersonalStore } = await import('../runtime/v21-worker.mjs');
   const directory = await mkdtemp(join(await realpath(tmpdir()), 'dotbridge-inbound-watch-'));
-  const scope = { grantId: 'fixture-grant', sourceSubscription: 'fixture-source', bindingKey: 'fixture-pairing',
-    ownerKeyVersion: 'fixture-owner-key' };
+  const scope = { grantId: 'fixture-grant', sourceSubscription: 'sub_' + '1'.repeat(64), bindingKey: 'fixture-pairing',
+    ownerKeyVersion: '2'.repeat(64) };
   const option = { Store: PersonalStore, directory, namespace: 'messages', env: {
     DOTBRIDGE_INBOUND_HANDOFF_TICKET: { routed: true, inbox, maxBytes: inboundOriginalBytes, jobLifetimeMs: 60 * 60_000 },
   } };
@@ -249,6 +249,8 @@ test('one watch opens for the frozen command, target and original after payload 
   const open = { action: 'open', eventId, projectId: target.projectId, threadId: target.threadId, reportEveryMinutes: 0,
     outerDigest: createHash('sha256').update(eventId + '\n把这份日志交给示例会话').digest('hex') };
   const now = Date.now();
+  const firstLease = now + 30_000;
+  const renewedLease = now + 10 * 60_000;
   const retainUntil = now + 120 * 60_000;
   file.expiresAt = retainUntil;
 
@@ -258,8 +260,10 @@ test('one watch opens for the frozen command, target and original after payload 
   const digest = createHash('sha256').update(JSON.stringify('fixture')).digest('hex');
   const db = new DatabaseSync(join(directory, `messages-${digest}.sqlite`));
   try {
-    db.prepare(`UPDATE personal_state SET mode='auto', replies_enabled=1, grant_id=?, subscription_id=?, expires_at=?, owner_key_version=?`)
-      .run(scope.grantId, scope.sourceSubscription, retainUntil, scope.ownerKeyVersion);
+    db.prepare(`UPDATE personal_state SET mode='auto', replies_enabled=1, grant_id=?, subscription_id=?, expires_at=?,
+      owner_key_version=?, callback_url=?, signing_key=?, verified_at=?`)
+      .run(scope.grantId, scope.sourceSubscription, firstLease, scope.ownerKeyVersion,
+        'https://example.invalid/messages', 'whsec_' + 'a'.repeat(44), now);
     const event = db.prepare(`INSERT INTO personal_events
       (id, message_key, grant_id, occurred_at, payload_until, retain_until, event_state, received)
       VALUES (?, ?, ?, ?, ?, ?, 'accepted', 1)`);
@@ -284,7 +288,15 @@ test('one watch opens for the frozen command, target and original after payload 
   const jobs = await store.freezeRoutedInboundJobs(eventId, scope.grantId, scope.sourceSubscription, [file]);
   assert.equal(jobs.eventId, file.eventId);
   assert.ok(jobs.expiresAt >= now + 60 * 60_000 && jobs.expiresAt <= Date.now() + 60 * 60_000);
-  t.mock.timers.enable({ apis: ['Date'], now: now + 6 * 60_000 });
+  const liveJob = () => store.routedInboundJob(eventId, scope.grantId, scope.sourceSubscription, jobs.jobId);
+  const resume = () => store.routedInboundMatch(eventId, scope.grantId, scope.sourceSubscription);
+  assert.equal((await liveJob()).job.expiresAt, firstLease);
+  t.mock.timers.enable({ apis: ['Date'], now: now + 10_000 });
+  const { subscription, revision } = await store.subscriptionSnapshot();
+  assert.equal((await store.subscribe({ ...subscription, expectedRevision: revision, expiresAt: renewedLease })).ok, true);
+  t.mock.timers.setTime(now + 6 * 60_000);
+  assert.deepEqual(await resume(), jobs);
+  assert.equal((await liveJob()).job.expiresAt, renewedLease);
 
   assert.equal(await store.trackTask(scope, open), null);
   assert.equal(await store.trackTask(scope, { ...open, outerDigest: '0'.repeat(64) }, null, freeze), null);
@@ -305,4 +317,13 @@ test('one watch opens for the frozen command, target and original after payload 
   const verified = await store.inboundHandoffTarget(eventId, scope.grantId, scope.sourceSubscription);
   assert.deepEqual(verified, freeze);
   assert.deepEqual(await store.trackTask(scope, open, null, verified), replay);
+  t.mock.timers.setTime(renewedLease);
+  assert.equal(await liveJob(), null);
+  assert.equal(await resume(), null);
+  assert.equal(await store.trackTask(scope, open, null, verified), null);
+  const expired = await store.subscriptionSnapshot();
+  assert.equal((await store.subscribe({ ...subscription, expectedRevision: expired.revision, expiresAt: retainUntil })).ok, true);
+  assert.equal((await store.setControls({ mode: 'auto', repliesEnabled: true })).ok, true);
+  assert.equal(await liveJob(), null);
+  assert.equal(await resume(), null);
 });

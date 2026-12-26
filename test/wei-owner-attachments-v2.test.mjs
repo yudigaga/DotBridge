@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { ChildProcess, execFileSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { mkdir, mkdtemp, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
@@ -182,10 +182,27 @@ test('the V2 Windows loader advertises its private inbox and observes configurat
     assert.equal(parseWeiReceiverConfig({ ...config, inboxId: '  ' }), null);
     assert.equal(parseWeiReceiverConfig({ ...config, path: 'unexpected' }), null);
     await writeFile(configPath, JSON.stringify(config));
+    const spawn = ChildProcess.prototype.spawn;
+    const helpers = [];
+    t.mock.method(ChildProcess.prototype, 'spawn', function (options) {
+      if (options.file === psh) helpers.push(this);
+      return spawn.call(this, options);
+    });
     const host = await loadWeiReceiverHost(configPath);
+    t.after(() => host?.close());
     assert.deepEqual(host?.inbox, inbox);
     assert.deepEqual(await host.readIntakeStatus(), { outcome: 'ready_for_signed_original', mode: 'seoul_signed_original',
       ...inbox, maxBytes: inboundOriginalBytes, batchBytes: batchedChunkBytes, resumable: true });
+    const checks = await Promise.all(Array.from({ length: 4 }, () => host.verifyPrivateDirectory(receivedDirectory)));
+    assert.deepEqual(checks, [true, true, true, true]);
+    assert.equal(helpers.length, 1);
+    const acl = join(process.env.SystemRoot, 'System32', 'icacls.exe');
+    const testGroup = '*S-1-5-32-545';
+    execFileSync(acl, [receivedDirectory, '/grant', testGroup + ':(RA)'], { windowsHide: true });
+    assert.equal(await host.readIntakeStatus(), null);
+    execFileSync(acl, [receivedDirectory, '/remove:g', testGroup], { windowsHide: true });
+    assert.equal(await host.verifyPrivateDirectory(receivedDirectory), true);
+    assert.equal(helpers.length, 2);
     const requests = [
       { id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '2' } } },
       { method: 'notifications/initialized' },
@@ -200,4 +217,7 @@ test('the V2 Windows loader advertises its private inbox and observes configurat
     await writeFile(configPath, JSON.stringify({ ...config, inboxId: otherInbox.inboxId }));
     assert.equal(await host.inboxActive(), false);
     assert.equal(await host.readIntakeStatus(), null);
+    host.close();
+    assert.equal(await host.verifyPrivateDirectory(receivedDirectory), false);
+    assert.equal(helpers.length, 2);
   });

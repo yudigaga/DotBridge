@@ -4,8 +4,8 @@ import { cloudHandoffPayload, decodeAttachmentBase64, encodeAttachmentBase64, in
   from './attachment-handoff-source.mjs';
 import { savedOriginal, ticketFor } from './attachment-handoff-transfer.mjs';
 
-const leadMs = 8000;
-const maxStalledRecoveries = 2;
+const leadMs = 20_000;
+const maxStalledRecoveries = 5;
 const recoveryDelays = [0, 1_000, 2_000, 4_000];
 
 async function callHandoffTool(tool, input) {
@@ -65,8 +65,12 @@ export async function streamAttachmentOriginal({ selection, inbox, version, meta
   }
   const ticketOpen = (lead = 0) => active() && now() + lead < issued.expiresAt;
 
-  function progress() {
-    return recover(readProgress, { ticket: issued.ticket }, issued.expiresAt);
+  async function progress() {
+    let response = await recover(readProgress, { ticket: issued.ticket }, issued.expiresAt);
+    if (!response && active() && !ticketOpen(leadMs) && await renew()) {
+      response = await recover(readProgress, { ticket: issued.ticket }, issued.expiresAt);
+    }
+    return response;
   }
 
   function readyOffset(value) {
@@ -85,6 +89,7 @@ export async function streamAttachmentOriginal({ selection, inbox, version, meta
   let submittedEnd = offset;
   let stalled = 0;
   let part;
+  let nextPart;
   while (active()) {
     const uncertain = submittedEnd !== offset;
     if (uncertain || !ticketOpen(leadMs)) {
@@ -102,11 +107,18 @@ export async function streamAttachmentOriginal({ selection, inbox, version, meta
       if (!ticketOpen(leadMs)) break;
     }
 
-    part ??= await readAttachmentBatch(readOriginal, selection, version.commandEventId, offset, metadata);
+    if (!part) {
+      part = await (nextPart ?? readAttachmentBatch(readOriginal, selection, version.commandEventId, offset, metadata));
+      nextPart = undefined;
+    }
     if (!active()) break;
     if (!part) return blocked('source_verification_failed');
     if (!ticketOpen(leadMs)) continue;
     submittedEnd = part.end;
+    // Overlap one verified source read with the write. Only WEI can advance the offset.
+    if (!nextPart && submittedEnd < metadata.byteCount) {
+      nextPart = readAttachmentBatch(readOriginal, selection, version.commandEventId, submittedEnd, metadata);
+    }
     const response = cloudHandoffPayload(await callHandoffTool(collectBatch,
       { ticket: issued.ticket, offset, data: part.data }));
     if (!active()) break;

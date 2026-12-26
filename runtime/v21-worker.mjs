@@ -7517,8 +7517,8 @@ var PersonalStore = class extends DurableObject {
       if (!expected.length || expected.length !== candidates.length ||
           expected.some((item, index) => item.eventId !== candidates[index].eventId || item.attachmentId !== candidates[index].attachmentId)) return null;
       const policy = this.env.DOTBRIDGE_INBOUND_HANDOFF_TICKET;
-      const expiresAt = Math.min(now + policy.jobLifetimeMs, command.retain_until, this.#state().expires_at,
-        ...candidates.map(file => file.expiresAt));
+      // A continuous subscription may renew while this immutable job is in flight.
+      const expiresAt = Math.min(now + policy.jobLifetimeMs, command.retain_until, ...candidates.map(file => file.expiresAt));
       if (!Number.isSafeInteger(expiresAt) || expiresAt <= now || candidates.some(file => {
         const event = this.#event(file.eventId);
         return !event?.active || !event.received || event.event_state !== "accepted" || event.grant_id !== grantId ||
@@ -9142,15 +9142,18 @@ async function authorizeInboundHandoffCall(env, store, id, args, binding, grantI
       ? reply({ outcome: "diagnostic_recorded", diagnosticStage: args.diagnosticStage }) : denied();
     traceRequest();
     const { job, inbox } = current;
-    const stillAuthorized = async () => (await attachmentSnapshot(env, store, grantId))?.subscription.id === subscriptionId &&
-      Boolean(await store.routedInboundJob(args.eventId, grantId, subscriptionId, args.jobId)) && await activeInboundInbox(policy, inbox);
+    const activeJob = async () => (await attachmentSnapshot(env, store, grantId))?.subscription.id === subscriptionId &&
+      await activeInboundInbox(policy, inbox) && await store.routedInboundJob(args.eventId, grantId, subscriptionId, args.jobId);
+    const stillAuthorized = async () => Boolean(await activeJob());
     const file = await channel.describeInbound({ binding, grantId, subscriptionId, attachmentId: job.attachmentId, stillAuthorized });
     if (!file || file.name !== job.name || file.sha256 !== job.sha256 || file.byteCount !== job.byteCount ||
-        !Number.isSafeInteger(file.expiresAt) || !await stillAuthorized()) return denied();
+        !Number.isSafeInteger(file.expiresAt)) return denied();
+    const live = await activeJob();
+    if (!live) return denied();
     const { hostId, inboxId } = inbox;
     const { eventId, attachmentId, name, byteCount, sha256, jobId } = job;
     const issuedAt = Date.now();
-    const expiresAt = Math.min(issuedAt + policy.ttlMs, job.expiresAt, file.expiresAt);
+    const expiresAt = Math.min(issuedAt + policy.ttlMs, live.job.expiresAt, file.expiresAt);
     if (expiresAt <= issuedAt) return denied();
     const ticket = policy.sign({ eventId, attachmentId, hostId, inboxId,
       name, byteCount, sha256, issuedAt, expiresAt, commandEventId: args.eventId, jobId });

@@ -1,5 +1,5 @@
-import { execFile } from 'node:child_process';
-import { createHash, createPublicKey } from 'node:crypto';
+import { execFile, spawn } from 'node:child_process';
+import { createHash, createPublicKey, randomUUID } from 'node:crypto';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep, win32 } from 'node:path';
 import { promisify } from 'node:util';
@@ -49,6 +49,101 @@ foreach ($path in ($env:DOTBRIDGE_WEI_ACL_ENTRIES | ConvertFrom-Json)) {
 }
 if (![IO.Directory]::GetAccessControl($root).AreAccessRulesProtected) { exit 1 }
 `;
+
+// Each request runs the full filesystem check. Only the PowerShell process is reused.
+const aclWorkerScript = String.raw`
+$ErrorActionPreference = 'Stop'
+function Assert-PrivateReceiverAcl {
+${aclScript}
+}
+while ($null -ne ($request = [Console]::In.ReadLine())) {
+  Assert-PrivateReceiverAcl
+  [Console]::Out.WriteLine($request)
+  [Console]::Out.Flush()
+}
+`;
+const aclStartupTimeoutMs = 20_000;
+const aclCheckTimeoutMs = 5_000;
+const aclIdleMs = 60_000;
+const maxAclRequests = 8;
+
+function reusableAclCheck(shell, args, env) {
+  let worker;
+  let closed = false;
+  let idle;
+  const pending = new Map();
+
+  function stop(child) {
+    if (!child || worker !== child) return;
+    worker = undefined;
+    clearTimeout(idle);
+    child.stdin.destroy();
+    child.kill();
+    for (const finish of pending.values()) finish(false);
+  }
+
+  function launch() {
+    const child = spawn(shell, args, { env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
+    worker = child;
+    // A one-off library caller can exit while the helper is waiting for more input.
+    child.unref();
+    child.stdin.unref();
+    child.stdout.unref();
+    const failed = () => stop(child);
+    child.once('error', failed);
+    child.once('exit', failed);
+    child.stdin.on('error', failed);
+    child.stdout.on('error', failed);
+    let buffer = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', data => {
+      if (worker !== child) return;
+      buffer += data;
+      if (buffer.length > 38 * maxAclRequests) return failed();
+      const lines = buffer.split('\n');
+      buffer = lines.pop();
+      for (const line of lines) {
+        const finish = pending.get(line.replace(/\r$/u, ''));
+        if (!finish) return failed();
+        finish(true);
+      }
+      if (buffer.length > 37) return failed();
+      if (!pending.size) {
+        idle = setTimeout(failed, aclIdleMs);
+        idle.unref();
+      }
+    });
+    return child;
+  }
+
+  function check(signal) {
+    if (closed || signal?.aborted || pending.size >= maxAclRequests) return false;
+    clearTimeout(idle);
+    const timeout = worker && !pending.size ? aclCheckTimeoutMs : aclStartupTimeoutMs;
+    const child = worker ?? launch();
+    const request = randomUUID();
+    return new Promise(resolve => {
+      const cancel = () => stop(child);
+      const timer = setTimeout(cancel, timeout);
+      pending.set(request, accepted => {
+        pending.delete(request);
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', cancel);
+        resolve(accepted && !signal?.aborted);
+      });
+      signal?.addEventListener('abort', cancel, { once: true });
+      child.stdin.write(request + '\n');
+    });
+  }
+
+  return {
+    check,
+    close() {
+      closed = true;
+      stop(worker);
+    },
+  };
+}
 
 export function parseWeiReceiverConfig(value) {
   const large = value?.mode === 'signed-original-v2';
@@ -106,15 +201,17 @@ function directoryVerifier(config, configFile) {
     for (let path = entry; below(root, path); path = dirname(path)) entries.add(path);
   }
   const shell = join(SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const reusable = config.mode === 'signed-original-v2';
   const args = ['-NoProfile', '-NoLogo', '-NonInteractive', '-EncodedCommand',
-    Buffer.from(aclScript, 'utf16le').toString('base64')];
+    Buffer.from(reusable ? aclWorkerScript : aclScript, 'utf16le').toString('base64')];
   const env = Object.fromEntries(Object.entries({
     LOCALAPPDATA, SystemRoot, WINDIR, SystemDrive,
     DOTBRIDGE_WEI_OWNER_SID: ownerSid,
     DOTBRIDGE_WEI_PRIVATE_ROOT: root,
     DOTBRIDGE_WEI_ACL_ENTRIES: JSON.stringify([...entries]),
   }).filter(([, value]) => value));
-  return async (path, { signal } = {}) => {
+  const worker = reusable ? reusableAclCheck(shell, args, env) : null;
+  async function verify(path, { signal } = {}) {
     if (typeof path !== 'string' || relative(receivedDirectory, path) || signal?.aborted) return false;
     try {
       for (const entry of entries) {
@@ -122,14 +219,18 @@ function directoryVerifier(config, configFile) {
         if (info.isSymbolicLink() || relative(entry, await realpath(entry)) ||
             (files.has(entry) ? !info.isFile() : !info.isDirectory())) return false;
       }
-      await run(shell, args, { env, windowsHide: true, timeout: 5000, maxBuffer: 8192, signal });
+      if (worker) return await worker.check(signal);
+      await run(shell, args, { env, windowsHide: true, timeout: aclCheckTimeoutMs, maxBuffer: 8192, signal });
       return !signal?.aborted;
     } catch { return false; }
-  };
+  }
+  if (worker) verify.close = worker.close;
+  return verify;
 }
 
 export async function loadWeiReceiverHost(path) {
   if (process.platform !== 'win32' || !drivePath(path)) return null;
+  let cleanup;
   try {
     const configFile = resolve(path);
     const parseSource = source => source && parseWeiReceiverConfig(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(source)));
@@ -141,6 +242,7 @@ export async function loadWeiReceiverHost(path) {
       publicKeyFile: resolve(value.publicKeyFile) };
     const { target, pageId, receivedDirectory: directory } = config;
     const verifyPrivateDirectory = directoryVerifier(config, configFile);
+    cleanup = verifyPrivateDirectory?.close;
     if (!verifyPrivateDirectory || !await verifyPrivateDirectory(directory) ||
         !(await boundedFile(configFile, maxConfigBytes))?.equals(source)) return null;
     const bytes = await boundedFile(config.publicKeyFile, spkiBytes);
@@ -161,8 +263,9 @@ export async function loadWeiReceiverHost(path) {
           return await verifyPrivateDirectory(directory, { signal }) && await inboxActive();
         },
       });
+      cleanup = undefined;
       return {
-        directory, publicKey, verifyPrivateDirectory, inbox, inboxActive,
+        directory, publicKey, verifyPrivateDirectory, inbox, inboxActive, close: verifyPrivateDirectory.close,
         ...(listWorkspaceThreads && { listWorkspaceThreads }),
         async readIntakeStatus() {
           if (!await verifyPrivateDirectory(directory) || !await inboxActive()) return null;
@@ -180,12 +283,14 @@ export async function loadWeiReceiverHost(path) {
       },
     };
   } catch { return null; }
+  finally { cleanup?.(); }
 }
 
 async function main(args) {
   if (args.length !== 2 || args[0] !== '--config') return serveWindowsTicketMcp();
   const hostProvider = await loadWeiReceiverHost(args[1]);
-  return serveWindowsTicketMcp({ enabled: Boolean(hostProvider), hostProvider });
+  try { await serveWindowsTicketMcp({ enabled: Boolean(hostProvider), hostProvider }); }
+  finally { hostProvider?.close?.(); }
 }
 
 if (import.meta.main) await main(process.argv.slice(2)).catch(() => {

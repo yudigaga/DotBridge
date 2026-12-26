@@ -19,7 +19,7 @@ import { matchesKeys } from '../src/http.js';
 
 const workerModule = new URL('./v21-worker.mjs', import.meta.url);
 const shim = new URL('./worker-shim.mjs', import.meta.url).href;
-const expectedDigest = '5928abf54666bd5ef41f44ddfa91f9b2dd77db2751db7e7b2111b5c1305c5b90';
+const expectedDigest = '67b5969c59a9ba4e72fbeb4fe2521e7625c29675c775a607ff365977ffd9baed';
 if (createHash('sha256').update(readFileSync(workerModule)).digest('hex') !== expectedDigest) throw new Error('worker_bundle_hash_mismatch');
 const hook = registerHooks({
   resolve(specifier, context, next) {
