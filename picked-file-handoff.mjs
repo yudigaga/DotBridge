@@ -13,7 +13,7 @@ const select = x => Object.freeze(Object.fromEntries(selectionKeys.map(key => [k
 const absent = async () => null;
 
 // Internal, single-recipient handoff; the transport is supplied by the existing authorized host.
-export function createPickedFileHandoff({ enabled = false, readApprovedIntent, now = Date.now, signal } = {}) {
+export function createPickedFileHandoff({ enabled = false, readApprovedIntent, checkpoint, now = Date.now, signal } = {}) {
   if (enabled !== true || typeof readApprovedIntent !== 'function' || typeof now !== 'function' || signal?.aborted) {
     return Object.freeze({ stageOriginal: absent, readIntent: absent, readOriginal: absent, discard() { return false; }, close() {} });
   }
@@ -41,7 +41,7 @@ export function createPickedFileHandoff({ enabled = false, readApprovedIntent, n
     const at = now();
     return !closed && Number.isSafeInteger(at) && matchesKeys(found, intentKeys) &&
       same(input, found, selectionKeys) && token(found.sourceId) && token(found.approvalId) &&
-      isAttachmentName(found.name, { allowApk: true }) && hex(found.sha256) &&
+      isAttachmentName(found.name, { allowApk: true, allowMp4: true }) && hex(found.sha256) &&
       found.versionId === 'sha256-' + found.sha256 && Number.isSafeInteger(found.byteCount) &&
       found.byteCount > 0 && found.byteCount <= selectedOriginalBytes && Number.isSafeInteger(found.expiresAt) &&
       found.expiresAt > at && found.expiresAt - at <= selectedHandoffBudgetMs(found.byteCount) ? Object.freeze({ ...found }) : null;
@@ -74,14 +74,20 @@ export function createPickedFileHandoff({ enabled = false, readApprovedIntent, n
     readIntent: guarded(async lookup => {
       purge();
       const current = await authorized(lookup);
-      return same(current, entry?.intent, intentKeys) ? current : null;
+      return current && (same(current, entry?.intent, intentKeys) || checkpoint?.has(current)) ? current : null;
     }),
     readOriginal: guarded(async (intent, { signal: operation } = {}) => {
       if (operation?.aborted || !matchesKeys(intent, intentKeys)) return null;
       purge();
       const current = await authorized(select(intent));
-      if (operation?.aborted || !same(current, intent, intentKeys) || !same(current, entry?.intent, intentKeys)) return null;
-      return { fileId: current.fileId, versionId: current.versionId, bytes: Buffer.from(entry.bytes) };
+      if (operation?.aborted || !same(current, intent, intentKeys)) return null;
+      const bytes = same(current, entry?.intent, intentKeys) ? Buffer.from(entry.bytes) : await checkpoint?.read(current, operation);
+      if (!bytes) return null;
+      if (operation?.aborted || !same(current, await authorized(select(intent)), intentKeys)) {
+        bytes.fill(0);
+        return null;
+      }
+      return { fileId: current.fileId, versionId: current.versionId, bytes };
     }),
   });
 }

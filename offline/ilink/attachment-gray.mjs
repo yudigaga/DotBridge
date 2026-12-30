@@ -6,7 +6,7 @@ import { isRecord, isUuid, matchesKeys } from '../../src/http.js';
 import { ownerPeerBinding } from '../../wechat/scope.js';
 import { attachmentChunkBytes, eventArtifactBytes, inboundOriginalBytes, inlineAttachmentBytes } from './attachment-limits.mjs';
 import { readTool } from './dot-private-attachments.mjs';
-import { attachmentDownloadOutcome, createIlinkFileTransport } from './file-transport.mjs';
+import { attachmentDownloadOutcome, createIlinkFileTransport, nativeVideoSize } from './file-transport.mjs';
 import { createPersonalFileBridge, ownerAttachmentBindingKey } from './personal-file-bridge.mjs';
 import { commonAttachmentType, commonAttachmentMimeTypes } from './attachment-types.mjs';
 import { isAttachmentName, openPrivateFileStore } from './private-file-store.mjs';
@@ -113,12 +113,19 @@ function windowKey(window) {
 function selectAttachment(message, window, largeInbound) {
   const items = message?.item_list;
   if (!Array.isArray(items) || items.length !== 1) return { failure: 'unsupported_envelope' };
+  const capacity = largeInbound && window?.ownerFiles ? inboundOriginalBytes : eventArtifactBytes;
   if (window?.ownerFiles) {
     const item = items[0];
-    const payload = item?.type === 2 ? item.image_item : item?.file_item;
+    const payload = item?.type === 2 ? item.image_item : item?.type === 5 ? item.video_item : item?.file_item;
     if (!isRecord(payload) || Object.hasOwn(payload, 'ref_msg') || item.text_item || item.voice_item ||
-        item.video_item || item.tool_call_start_item || item.tool_call_result_item ||
-        (item.image_item && item.file_item)) return { failure: 'unsupported_envelope' };
+        item.tool_call_start_item || item.tool_call_result_item ||
+        [item.image_item, item.video_item, item.file_item].filter(Boolean).length !== 1) return { failure: 'unsupported_envelope' };
+    if (item.type === 5) {
+      const size = nativeVideoSize(payload.video_size, capacity);
+      if (size === null) return { failure: 'declared_size_mismatch' };
+      return { document: { name: 'video.mp4', nativeVideo: true,
+        byteCount: Math.min(capacity, size || capacity) } };
+    }
   }
   if (items[0]?.type === 2) return { directImage: true };
   if (items[0]?.type !== 4) return { failure: 'unsupported_envelope' };
@@ -129,7 +136,6 @@ function selectAttachment(message, window, largeInbound) {
   if (!(window?.ownerFiles || window?.documentFiles) || !documentMimeType(file?.file_name, window.ownerFiles)) {
     return { failure: 'file_name_mismatch' };
   }
-  const capacity = largeInbound && window.ownerFiles ? inboundOriginalBytes : eventArtifactBytes;
   if (typeof file.len !== 'string' || !/^[1-9][0-9]{0,8}(?![\s\S])/u.test(file.len) ||
       Number(file.len) > capacity) return { failure: 'declared_size_mismatch' };
   return { document: { name: file.file_name, byteCount: Number(file.len) } };
@@ -249,8 +255,29 @@ export function openAttachmentGray({ directory, loadBinding, now = Date.now, lar
         const reportIngress = outcome => context?.ingressDiagnostic?.('attachment', outcome);
         const current = await snapshot();
         const { fixture, directImage, document, failure } = selectAttachment(message, current?.window, largeInbound === true);
+        const video = message?.item_list?.length === 1 && message.item_list[0]?.type === 5;
+        const declared = video ? message.item_list[0].video_item?.video_size : undefined;
+        const videoId = message?.message_id === undefined ? 'item' : 'message';
+        // A single native video may have only the item's ID. Derivation and staging must use the same ID.
+        if (document?.nativeVideo && message.message_id === undefined && isNativeMessageId(message.item_list[0].msg_id)) {
+          message = { ...message, message_id: message.item_list[0].msg_id };
+        }
         const originalId = sourceId(message);
+        const reportVideo = outcome => {
+          if (!video || !diagnosticsEnabled || !classifyAttachment || !current?.window.ownerFiles ||
+              current.window.bindingKey !== pairingKey || current.pairing.pairingId !== context?.pairingId ||
+              message.from_user_id !== current.binding.senderId || message.to_user_id !== current.binding.botId ||
+              message.group_id || message.message_type !== 1) return;
+          const sizeForm = declared === undefined ? 'absent' : declared === 0 || declared === '0' ? 'zero' :
+            typeof declared === 'string' ? 'string' : !Number.isSafeInteger(declared) ? 'other' :
+            declared % 16 === 0 ? 'aligned' : 'unaligned';
+          try {
+            void Promise.resolve(emit({ stage: 'video_intake', outcome, at: now(),
+              idSource: originalId ? videoId : 'unavailable', sizeForm })).catch(() => {});
+          } catch { /* Reporting is independent of staging. */ }
+        };
         if ((!fixture && !directImage && !document) || !originalId || context?.signal?.aborted) {
+          reportVideo(failure ?? 'source_rejected');
           if (diagnosticsEnabled) reportForSource(failure ?? 'source_rejected', current, message, context);
           reportIngress(failure ?? 'source_rejected');
           return rejected();
@@ -270,6 +297,7 @@ export function openAttachmentGray({ directory, loadBinding, now = Date.now, lar
           return sameWindow(window, fresh?.window) && !context.signal?.aborted ? fresh.pairing : null;
         }
         const reportSource = outcome => {
+          if (outcome !== 'staged') reportVideo(outcome);
           reportForSource(outcome, current, message, context);
           reportIngress(outcome);
         };
@@ -291,12 +319,12 @@ export function openAttachmentGray({ directory, loadBinding, now = Date.now, lar
           const spool = window.ownerFiles && largeInbound === true ? store.openOwnerOriginals() : null;
           const stageOriginalFile = spool && document?.byteCount > eventArtifactBytes
             ? async (item, { name, signal, stillAuthorized }) => spool.stage(privateRef, {
-                name, byteCount: document.byteCount, stillAuthorized,
+                name, byteCount: document.byteCount, nativeVideo: document.nativeVideo, stillAuthorized,
                 async writeOriginal(write) {
                   reportIngress('download_started');
                   try {
                     const count = await transport.downloadOriginalFile(item, {
-                      signal, expectedFileBytes: document.byteCount, write,
+                      signal, expectedFileBytes: document.byteCount, ownerNativeVideo: document.nativeVideo, write,
                     });
                     downloaded = true;
                     reportIngress('download_complete');
@@ -320,7 +348,7 @@ export function openAttachmentGray({ directory, loadBinding, now = Date.now, lar
                   const sizePolicy = directImage ? {
                     allowMissingImageSize: true,
                     ...(window.ownerFiles && { ownerNativeImage: true, reportImageMetadata: reportIngress }),
-                  } : { expectedFileBytes: (fixture ?? document).byteCount };
+                  } : document?.nativeVideo ? { ownerNativeVideo: true } : { expectedFileBytes: (fixture ?? document).byteCount };
                   reportIngress('download_started');
                   const bytes = await transport.download(item, { ...options, ...sizePolicy });
                   reportIngress('download_complete');
@@ -345,7 +373,7 @@ export function openAttachmentGray({ directory, loadBinding, now = Date.now, lar
                 }
                 const matches = fixture
                   ? fixtures.get(name) === fixture && bytes.length === fixture.byteCount && digest(bytes) === fixture.sha256
-                  : name === document.name && bytes.length === document.byteCount;
+                  : name === document.name && (document.nativeVideo ? bytes.length <= document.byteCount : bytes.length === document.byteCount);
                 if (!matches) {
                   stageFailure = 'digest_mismatch';
                   return null;

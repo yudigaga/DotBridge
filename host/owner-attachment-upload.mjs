@@ -6,6 +6,7 @@ import { inlineAttachmentBytes, selectedOriginalBytes, selectedLargeStageThresho
   selectedStagingBudgetMs, selectedHandoffBudgetMs, selectedRetryBudgetMs } from '../offline/ilink/attachment-limits.mjs';
 import { isAttachmentName } from '../offline/ilink/private-file-store.mjs';
 import { isUuid, matchesKeys } from '../src/http.js';
+import { createUploadCheckpoint } from './selected-upload-checkpoint.mjs';
 
 const selectionKeys = ['eventId', 'fileId', 'versionId', 'bindingKey', 'grantId', 'subscriptionId'];
 const permitKeys = [...selectionKeys, 'byteCount', 'sha256', 'expiresAt'];
@@ -52,6 +53,12 @@ export function createOwnerAttachmentUpload({ db, role, bindingKey, now = Date.n
   const reserved = db.prepare(`SELECT 1 FROM owner_attachment_reservations
     WHERE event_id=? AND binding_key=? AND subscription_id=? AND source_id=? AND expires_at>?`);
   const live = row => !signal?.aborted && row && row.expiresAt > now();
+  const chunks = createUploadCheckpoint(db, { role, now, signal });
+  function inFlight(scope) {
+    const row = lookup.get(scope.eventId, bindingKey);
+    return Boolean(live(row) && row.state === 'staged' && same(row, scope, selectionKeys) &&
+      submission.get(row.eventId, row.fileId)?.outcome === 'submitting');
+  }
   if (role === 'peer') return Object.freeze({
     isReserved(eventId, { sourceId, subscriptionId }) {
       return !signal?.aborted && Boolean(reserved.get(eventId, bindingKey, subscriptionId, sourceId, now()));
@@ -62,11 +69,20 @@ export function createOwnerAttachmentUpload({ db, role, bindingKey, now = Date.n
       if (!live(row) || !id(row.sourceId) || !['staging', 'staged'].includes(row.state) || !same(row, scope, selectionKeys)) return null;
       return Object.freeze({ ...present(row, permitKeys), sourceId: row.sourceId, approvalId: row.fileId, name: row.name });
     },
-    inFlight(scope) {
-      const row = lookup.get(scope.eventId, bindingKey);
-      return Boolean(live(row) && row.state === 'staged' && same(row, scope, selectionKeys) &&
-        submission.get(row.eventId, row.fileId)?.outcome === 'submitting');
-    },
+    inFlight,
+    checkpoint: Object.freeze({
+      has(intent) {
+        const row = lookup.get(intent.eventId, bindingKey);
+        const send = row && submission.get(row.eventId, row.fileId);
+        return Boolean(live(row) && row.state === 'staged' && same(row, intent, permitKeys) &&
+          (!send || send.outcome === 'submitting') && chunks.position(row.fileId).end === row.byteCount);
+      },
+      async read(intent, operation) {
+        const authorized = () => !operation?.aborted && inFlight(intent) &&
+          same(lookup.get(intent.eventId, bindingKey), intent, permitKeys);
+        return chunks.read(intent, authorized);
+      },
+    }),
   });
 
   const insert = db.prepare(`INSERT OR IGNORE INTO owner_attachment_uploads
@@ -88,6 +104,8 @@ export function createOwnerAttachmentUpload({ db, role, bindingKey, now = Date.n
   )`);
   const byToken = db.prepare(`SELECT ${permitColumns} FROM owner_attachment_uploads
     WHERE token_sha256 = ? AND binding_key = ? AND state IN ('issued', 'staging') AND expires_at > ?`);
+  const checkpointByToken = db.prepare(`SELECT ${permitColumns} FROM owner_attachment_uploads
+    WHERE token_sha256=? AND binding_key=? AND state IN ('issued','staging','staged') AND expires_at>?`);
   const claim = db.prepare(`UPDATE owner_attachment_uploads AS target SET state = 'staging'
     WHERE event_id = ? AND file_id = ? AND binding_key = ? AND state = 'issued' AND expires_at > ?
     AND NOT EXISTS (
@@ -108,7 +126,57 @@ export function createOwnerAttachmentUpload({ db, role, bindingKey, now = Date.n
     return same(row, permit, permitKeys) ? row : null;
   }
 
+  function resumable(permit, reservedOnly) {
+    const row = selected(permit);
+    return live(row) && ['issued', 'staging', 'staged'].includes(row.state) &&
+      !submission.get(row.eventId, row.fileId) &&
+      (!reservedOnly || priorReservation.get(row.eventId, bindingKey, row.subscriptionId, row.grantId, row.sourceId, now()))
+      ? row : null;
+  }
+
+  function acceptChunk(permit, offset, bytes, reservedOnly) {
+    const row = resumable(permit, reservedOnly);
+    if (!row || !bytes.length || offset + bytes.length > row.byteCount) return null;
+    const { end } = chunks.position(row.fileId);
+    if (offset < end) return chunks.matches(row.fileId, offset, bytes) ? row.state : null;
+    if (offset !== end || row.state === 'staged') return null;
+    // Keep the single pending original limit across API restarts.
+    if (row.state === 'issued' && !claim.run(row.eventId, row.fileId, bindingKey, now(), 0, now()).changes) return null;
+    chunks.append(row.fileId, offset, bytes);
+    return 'staging';
+  }
+
   return Object.freeze({
+    close: chunks.close,
+    readChunkPermit(uploadToken, reservedOnly) {
+      if (signal?.aborted || typeof uploadToken !== 'string' || !/^dbu_[A-Za-z0-9_-]{43}$(?![\s\S])/u.test(uploadToken)) return null;
+      const row = checkpointByToken.get(tokenHash(uploadToken), bindingKey, now());
+      return row && resumable(row, reservedOnly) ? present(row, permitKeys) : null;
+    },
+    progress(permit, reservedOnly) {
+      const row = resumable(permit, reservedOnly);
+      if (!row) return null;
+      const { offset, end } = chunks.position(row.fileId);
+      if (row.state === 'staged') return end === row.byteCount ? { outcome: 'staged_not_sent', nextOffset: end } : null;
+      // A crash during the final hash check leaves the last block unacknowledged.
+      return { outcome: 'receiving', nextOffset: end === row.byteCount ? offset : end };
+    },
+    writeChunk(permit, offset, bytes, reservedOnly) {
+      db.exec('BEGIN IMMEDIATE');
+      let state;
+      try {
+        state = acceptChunk(permit, offset, bytes, reservedOnly);
+        db.exec('COMMIT');
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
+      if (state && offset === 0) chunks.schedule();
+      return state;
+    },
+    verifyChunks(permit, reservedOnly) {
+      return chunks.verify(permit, () => resumable(permit, reservedOnly)?.state === 'staging');
+    },
     hasReservation({ eventId, grantId, subscriptionId, sourceId }) {
       return !signal?.aborted && Boolean(priorReservation.get(eventId, bindingKey, subscriptionId, grantId, sourceId, now()));
     },
@@ -123,7 +191,7 @@ export function createOwnerAttachmentUpload({ db, role, bindingKey, now = Date.n
       const at = now();
       if (signal?.aborted || !matchesKeys(input, beginKeys) || input.bindingKey !== bindingKey ||
           !isUuid(input.eventId) || input.eventId.length !== 36 || !id(input.grantId) || !subscription(input.subscriptionId) ||
-          !id(input.sourceId) || !isAttachmentName(input.fileName, { allowApk: true }) || !hex(input.sha256) ||
+          !id(input.sourceId) || !isAttachmentName(input.fileName, { allowApk: true, allowMp4: true }) || !hex(input.sha256) ||
           !Number.isSafeInteger(input.byteCount) || input.byteCount < 1 || input.byteCount > selectedOriginalBytes ||
           !Number.isSafeInteger(at) || !Number.isSafeInteger(input.expiresAt) || input.expiresAt <= at) return null;
       const image = /\.(png|jpg|jpeg)$/iu.test(input.fileName);
@@ -160,12 +228,15 @@ export function createOwnerAttachmentUpload({ db, role, bindingKey, now = Date.n
       const expiresAt = Math.min(row.expiresAt, at + selectedHandoffBudgetMs(row.byteCount));
       if (expiresAt < row.expiresAt && limitHandoff.run(expiresAt, row.eventId, row.fileId, bindingKey,
         row.expiresAt, at).changes !== 1) return null;
+      if (expiresAt < row.expiresAt) chunks.schedule();
       return Object.freeze({ ...permit, expiresAt });
     },
     finish(permit, outcome) {
       if (outcome !== 'staged' && outcome !== 'failed') return false;
       const row = selected(permit);
-      return Boolean(row && finish.run(outcome, row.eventId, row.fileId, bindingKey, outcome, now()).changes === 1);
+      if (!row || finish.run(outcome, row.eventId, row.fileId, bindingKey, outcome, now()).changes !== 1) return false;
+      if (outcome === 'failed') chunks.discard(row.fileId);
+      return true;
     },
     async submitOnce(scope, sha256, check, send) {
       const row = lookup.get(scope.eventId, bindingKey);
@@ -173,7 +244,7 @@ export function createOwnerAttachmentUpload({ db, role, bindingKey, now = Date.n
           !same(row, scope, ['eventId', 'bindingKey', 'subscriptionId', 'sourceId', 'grantId'])) return 'rejected';
       if (submission.get(row.eventId, row.fileId)) return 'duplicate';
       const permit = present(row, permitKeys);
-      if (!live(row) || await check(permit) !== true || !live(row)) return 'rejected';
+      if (!live(row) || await check(permit) !== true || !resumable(permit, true)) return 'rejected';
       if (claimSubmission.run(now(), row.eventId, row.fileId, bindingKey, now()).changes !== 1) return 'duplicate';
       let outcome = 'unknown';
       try {
@@ -188,6 +259,7 @@ export function createOwnerAttachmentUpload({ db, role, bindingKey, now = Date.n
       } catch { outcome = 'unknown'; }
       try { return finishSubmission.run(outcome, row.eventId, row.fileId).changes === 1 ? outcome : 'unknown'; }
       catch { return 'unknown'; }
+      finally { chunks.discard(row.fileId); }
     },
   });
 }
@@ -230,6 +302,7 @@ export function openOwnerAttachmentUpload({ role, directory, bindingKey, signal 
   const close = () => {
     if (closed) return;
     closed = true;
+    core?.close?.();
     db?.close();
   };
   function initialize() {
@@ -238,6 +311,10 @@ export function openOwnerAttachmentUpload({ role, directory, bindingKey, signal 
     catch (error) { db.close(); db = undefined; throw error; }
   }
   if (role === 'peer') return Object.freeze({
+    checkpoint: Object.freeze({
+      has: intent => !closed && core?.checkpoint.has(intent),
+      read: (intent, operation) => !closed && core?.checkpoint.read(intent, operation),
+    }),
     isReserved(eventId, source) {
       if (closed || signal?.aborted) return false;
       try { if (!core) initialize(); return core.isReserved(eventId, source); }

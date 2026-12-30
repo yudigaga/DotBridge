@@ -1,6 +1,6 @@
 import { createSeoulSelectedFileApi, createSeoulSelectedFileContext, createSeoulSelectedFileSubmit } from '../selected-file-ipc.mjs';
 import { openOwnerAttachmentUpload } from './owner-attachment-upload.mjs';
-import { attachmentChunkBytes, selectedLargeStageThresholdBytes } from '../offline/ilink/attachment-limits.mjs';
+import { attachmentChunkBytes } from '../offline/ilink/attachment-limits.mjs';
 import { createPinnedArchiveVerifier } from '../offline/ilink/verify-archive.mjs';
 
 export const selectedFileStage = '/personal/attachments/stage-selected';
@@ -47,16 +47,8 @@ export function createSelectedResultApi({ authority, directory, bindingKey, load
   });
   const submit = authority.submitEnabled === true && createSubmit({ enabled: true, directory, signal });
   const hasContext = submit && createContext({ enabled: true, directory, signal });
-  let pending;
   let finalizing = false;
   const reject = () => ({ outcome: 'rejected' });
-  function clearPending() {
-    if (!pending) return;
-    clearTimeout(pending.timer);
-    pending.bytes.fill(0);
-    pending = undefined;
-  }
-  signal?.addEventListener('abort', clearPending, { once: true });
 
   async function finishStage(request, uploadPermit, check) {
     // The Peer handoff has a shorter ceiling than large MCP staging.
@@ -76,51 +68,49 @@ export function createSelectedResultApi({ authority, directory, bindingKey, load
     } finally { staging.delete(request); }
   }
 
-  async function uploadChunk({ eventId, grantId, offset, chunkBase64, uploadToken }, check) {
+  async function chunkPermit({ eventId, grantId, uploadToken }, check) {
+    const permit = authority.readChunkPermit(uploadToken, Boolean(submit));
+    return permit && permit.eventId === eventId && permit.grantId === grantId && await live(permit, check) ? permit : null;
+  }
+
+  async function uploadProgress(input, check) {
+    const permit = await chunkPermit(input, check);
+    return permit && authority.progress(permit, Boolean(submit)) || reject();
+  }
+
+  async function uploadChunk(input, check) {
+    const { offset, chunkBase64 } = input;
     if (signal?.aborted || finalizing || !Number.isSafeInteger(offset) || offset < 0 ||
-        typeof chunkBase64 !== 'string' || !chunkBase64.length || chunkBase64.length > 4 * Math.ceil(attachmentChunkBytes / 3) ||
-        typeof uploadToken !== 'string' || !/^dbu_[A-Za-z0-9_-]{43}$(?![\s\S])/u.test(uploadToken)) return reject();
-    const permit = authority.readForUpload({ headers: new Headers({ authorization: 'Bearer ' + uploadToken }) });
-    if (!permit || permit.eventId !== eventId || permit.grantId !== grantId || !await live(permit, check) || finalizing) return reject();
+        typeof chunkBase64 !== 'string' || !chunkBase64.length || chunkBase64.length > 4 * Math.ceil(attachmentChunkBytes / 3)) {
+      return reject();
+    }
+    const permit = await chunkPermit(input, check);
+    if (!permit || finalizing) return reject();
     const chunk = Buffer.from(chunkBase64, 'base64');
+    const nextOffset = offset + chunk.length;
     try {
-      const nextOffset = offset + chunk.length;
-      if (chunk.length > attachmentChunkBytes || chunk.toString('base64') !== chunkBase64 ||
+      if (!chunk.length || chunk.length > attachmentChunkBytes || chunk.toString('base64') !== chunkBase64 ||
           nextOffset > permit.byteCount) return reject();
-      if (!pending) {
-        if (offset !== 0 || !authority.claim(permit)) return reject();
-        const timer = setTimeout(clearPending, Math.max(1, permit.expiresAt - Date.now()));
-        timer.unref?.();
-        pending = { timer, fileId: permit.fileId, offset: 0, bytes: Buffer.alloc(permit.byteCount) };
-      }
-      if (pending.fileId !== permit.fileId || pending.offset !== offset || !authority.isStaging(permit)) return reject();
-      chunk.copy(pending.bytes, offset);
-      pending.offset = nextOffset;
+      const state = authority.writeChunk(permit, offset, chunk, Boolean(submit));
+      if (!state) return reject();
       if (nextOffset < permit.byteCount) return { outcome: 'receiving', nextOffset };
-      const bytes = pending.bytes;
-      const large = permit.byteCount > selectedLargeStageThresholdBytes;
-      if (large) finalizing = true;
-      try {
-        // Do not make Request's full-buffer copy for a large original.
-        const body = large ? new ReadableStream({ start(controller) { controller.enqueue(bytes); controller.close(); } }) : bytes;
-        const request = new Request('http://localhost' + selectedFileStage, { method: 'POST', body, signal,
-          ...(large && { duplex: 'half' }),
-          headers: { 'content-type': 'application/octet-stream', 'content-length': String(permit.byteCount) } });
-        if (!large) clearPending();
-        const response = await finishStage(request, permit, check);
-        if (response.status === 202) return { outcome: 'staged_not_sent', nextOffset };
-        return response.status < 500 ? reject() : { outcome: 'unknown' };
-      } finally {
-        if (large) {
-          clearPending();
-          finalizing = false;
-        }
-      }
+      if (state === 'staged') return { outcome: 'staged_not_sent', nextOffset };
     } finally { chunk.fill(0); }
+
+    finalizing = true;
+    try {
+      if (!await authority.verifyChunks(permit, Boolean(submit)) || !await live(permit, check)) {
+        authority.finish(permit, 'failed');
+        return reject();
+      }
+      const staged = authority.preparePeerHandoff(permit);
+      if (!staged || !authority.finish(staged, 'staged')) return { outcome: 'unknown' };
+      return { outcome: 'staged_not_sent', nextOffset };
+    } finally { finalizing = false; }
   }
   return Object.freeze({
     mcpOnly: authority.mcpOnly === true,
-    uploadChunk,
+    uploadChunk, uploadProgress,
     ...(submit && {
       async reserveResult(scope, commit) {
         const { eventId, sourceId, subscriptionId } = scope;
@@ -155,8 +145,6 @@ export function createSelectedResultApi({ authority, directory, bindingKey, load
       return finishStage(request, permit, check);
     },
     close() {
-      clearPending();
-      signal?.removeEventListener('abort', clearPending);
       authority.close?.();
     },
   });

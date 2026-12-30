@@ -77,7 +77,8 @@ export function createPeerAttachmentEgress({
     }
   }
 
-  async function rememberReplyContext({ binding, eventId, sourceId, contextToken, observedAt, subscriptionId, peerBuild = false } = {}) {
+  async function rememberReplyContext({ binding, eventId, sourceId, contextToken, observedAt, subscriptionId,
+    peerBuild = false, nativeVideo = false } = {}) {
     if ((peerBuild ? peerBuild !== true || !buildReady : !resultReady && !returnReady) || lifetime.aborted ||
         !eventIdValid(eventId) || !opaque(sourceId) || !opaque(contextToken, 4096) ||
         !Number.isSafeInteger(observedAt) || observedAt <= 0) return false;
@@ -94,6 +95,7 @@ export function createPeerAttachmentEgress({
       if (contexts.has(eventId) || contexts.size >= maxEventContexts) return false;
       const { accountId, botId, senderId } = pair.binding;
       contexts.set(eventId, { eventId, sourceId, observedAt, contextToken, peerBuild, pairingKey: pair.key,
+        nativeVideo: nativeVideo === true && !peerBuild,
         binding: { accountId, botId, senderId }, chatType: 'direct', subscriptionId: observedLease });
       return true;
     } catch { return false; }
@@ -113,11 +115,17 @@ export function createPeerAttachmentEgress({
   }
 
   async function execute(options, send) {
+    const unavailable = () => {
+      emitReplyDiagnostic(options?.diagnostic, 'attachment_peer', 'rejected', 'subscription_unavailable');
+      return rejected();
+    };
     try {
       const activeSignal = options?.signal ? AbortSignal.any([lifetime, options.signal]) : lifetime;
-      if (activeSignal.aborted) return rejected();
-      const subscriptionId = await readActiveSubscription(activeSignal);
-      if (typeof subscriptionId !== 'string' || !leaseId.test(subscriptionId) || activeSignal.aborted) return rejected();
+      if (activeSignal.aborted) return unavailable();
+      let subscriptionId;
+      try { subscriptionId = await readActiveSubscription(activeSignal); }
+      catch { return unavailable(); }
+      if (typeof subscriptionId !== 'string' || !leaseId.test(subscriptionId) || activeSignal.aborted) return unavailable();
       const live = async () => !activeSignal.aborted &&
         await readActiveSubscription(activeSignal) === subscriptionId && !activeSignal.aborted;
       const activeStore = {
@@ -133,7 +141,7 @@ export function createPeerAttachmentEgress({
           stillAuthorized: async () => !activeSignal.aborted && await delivery.stillAuthorized() === true && await live(),
         });
       }
-      const transport = { sendFile: guarded('sendFile'), sendImage: guarded('sendImage') };
+      const transport = { sendFile: guarded('sendFile'), sendImage: guarded('sendImage'), sendVideo: guarded('sendVideo') };
       return await send({ live, transport, store: activeStore, subscriptionId, signal: activeSignal });
     } catch { return rejected(); }
   }
@@ -147,13 +155,17 @@ export function createPeerAttachmentEgress({
             !opaque(input.grantId) || typeof input.stillAuthorized !== 'function') return Promise.resolve(rejected());
         const { eventId, fileId, versionId, binding, grantId, stillAuthorized } = input;
         const diagnostic = options?.diagnostic;
+        const reject = (code, result = rejected()) => {
+          emitReplyDiagnostic(diagnostic, 'attachment_peer', 'rejected', code);
+          return result;
+        };
         return execute(options, async ({ live, transport, store, subscriptionId, signal: activeSignal }) => {
-          if (input.subscriptionId !== subscriptionId) return rejected();
+          if (input.subscriptionId !== subscriptionId) return reject('subscription_unavailable');
           const pairing = await loadPairing();
           const bindingKey = ownerAttachmentBindingKey(pairing);
           const caller = ownerPeerBinding({ accountId: binding?.accountId, botId: binding?.botId, senderId: binding?.senderId });
           if (!bindingKey || binding?.routeKind !== 'owner-peer' || !caller ||
-              caller.botId !== pairing.botId || caller.senderId !== pairing.scannerId) return rejected();
+              caller.botId !== pairing.botId || caller.senderId !== pairing.scannerId) return reject('binding_mismatch');
           const selected = Object.freeze({ eventId, fileId, versionId, bindingKey, grantId, subscriptionId });
           const apkVerification = existingApk?.verification;
           const stillLive = async () => await live() && await stillAuthorized() === true &&
@@ -161,19 +173,27 @@ export function createPeerAttachmentEgress({
           const read = async () => {
             if (!await stillLive()) return null;
             const record = await xiaozhiReturn.readIntent(selected);
-            return matchesKeys(record, approvalFields) && sameFields(record, selected, Object.keys(selected)) &&
-              isAttachmentName(record.name, { allowApk: trustedSelectedResult === true || Boolean(apkVerification) }) &&
-              record.versionId === 'sha256-' + record.sha256 &&
+            if (!matchesKeys(record, approvalFields) || !sameFields(record, selected, Object.keys(selected)) ||
+                !isAttachmentName(record.name, { allowApk: true, allowMp4: true })) return null;
+            if (/\.apk$/iu.test(record.name) && !apkVerification && trustedSelectedResult !== true) {
+              return reject('apk_verifier_unavailable', null);
+            }
+            return record.versionId === 'sha256-' + record.sha256 &&
               opaque(record.sourceId) && opaque(record.approvalId) && Number.isSafeInteger(record.byteCount) &&
               record.byteCount > 0 && record.byteCount <= (/\.(?:png|jpe?g)$/iu.test(record.name) ? inlineAttachmentBytes : selectedOriginalBytes) &&
               Number.isSafeInteger(record.expiresAt) && record.expiresAt > now() &&
               record.expiresAt - now() <= selectedHandoffBudgetMs(record.byteCount)
               ? Object.freeze({ ...record }) : null;
           };
-          const approval = await read();
-          if (!approval) return rejected();
-          const verifyApk = /\.apk$/iu.test(approval.name) && trustedSelectedResult !== true
-            ? createPinnedArchiveVerifier(apkVerification) : null;
+          let approval;
+          try { approval = await read(); }
+          catch { return reject('intent_unavailable'); }
+          if (!approval) return reject('intent_unavailable');
+          let verifyApk;
+          if (/\.apk$/iu.test(approval.name) && trustedSelectedResult !== true) {
+            try { verifyApk = createPinnedArchiveVerifier(apkVerification); }
+            catch { return reject('apk_verifier_unavailable'); }
+          }
           const peerBuild = contexts.get(eventId)?.peerBuild === true;
           const context = () => loadReplyContext({ eventId, sourceId: approval.sourceId }, subscriptionId,
             peerBuild, peerBuild ? buildContextMs : selectedResultLifetimeMs);
@@ -190,7 +210,10 @@ export function createPeerAttachmentEgress({
           };
           const id = createHash('sha256').update(JSON.stringify(['xiaozhi-event-attachment/v1', eventId, fileId, versionId])).digest('hex');
           if (store.has({ bindingKey, direction: 'outbound', id })) return { outcome: 'duplicate' };
-          const sendOriginal = /\.(?:png|jpe?g)$/iu.test(approval.name) ? transport.sendImage : transport.sendFile;
+          const nativeVideo = contexts.get(eventId)?.nativeVideo === true;
+          if (nativeVideo && !/\.mp4$/iu.test(approval.name)) return reject('original_mismatch');
+          const sendOriginal = nativeVideo ? transport.sendVideo :
+            /\.(?:png|jpe?g)$/iu.test(approval.name) ? transport.sendImage : transport.sendFile;
           const returnTransport = {
             sendFile: delivery => xiaozhiReturn.submitOnce(selected, async (permit, { stillAuthorized: inFlight }) => {
               if (!matchesKeys(permit, approvalFields) || !sameFields(permit, approval, approvalFields) ||
@@ -207,11 +230,19 @@ export function createPeerAttachmentEgress({
           const bridge = createPersonalFileBridge({ loadPairing, loadContext: context, store, transport: returnTransport,
             now, eventArtifacts: true, selectedOriginals: true,
             async readApprovedFile() {
-              if (!await stillPinned()) return null;
-              const file = await xiaozhiReturn.readOriginal(approval, { signal: activeSignal });
+              if (!await stillPinned()) return reject('authorization_rejected', null);
+              let file;
+              try { file = await xiaozhiReturn.readOriginal(approval, { signal: activeSignal }); }
+              catch { return reject('original_unavailable', null); }
+              if (!file) return reject('original_unavailable', null);
               if (!matchesKeys(file, ['fileId', 'versionId', 'bytes']) || file.fileId !== fileId || file.versionId !== versionId ||
-                  !Buffer.isBuffer(file.bytes) || file.bytes.length !== approval.byteCount ||
-                  (verifyApk && await verifyApk(file.bytes) !== true) || !await stillPinned()) return null;
+                  !Buffer.isBuffer(file.bytes) || file.bytes.length !== approval.byteCount) return reject('original_mismatch', null);
+              if (verifyApk) {
+                try {
+                  if (await verifyApk(file.bytes) !== true) return reject('apk_verification_rejected', null);
+                } catch { return reject('apk_verifier_unavailable', null); }
+              }
+              if (!await stillPinned()) return reject('authorization_rejected', null);
               return { id, kind: 'owner-native-file', bindingKey, name: approval.name, sha256: approval.sha256,
                 expiresAt: approval.expiresAt, bytes: file.bytes };
             },

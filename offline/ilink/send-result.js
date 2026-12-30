@@ -45,11 +45,14 @@ export function classifySendResult(result, sourceId, containsSecret, onClassifie
     return replyId ? { outcome, replyId } : { outcome };
   };
   // An authenticated ID-only response supplies the native key for the reply cache.
-  if (isRecord(result) && Object.getPrototypeOf(result) === Object.prototype &&
-      (matchesKeys(result, []) || (matchesKeys(result, ['errmsg']) && result.errmsg === '') ||
-        (matchesKeys(result, ['message_id']) && isNativeMessageId(result.message_id) &&
-          result.message_id !== sourceId && !containsSecret(result.message_id)))) {
-    return finish('submitted', 'provider_status_absent', result.message_id);
+  if (isRecord(result) && Object.getPrototypeOf(result) === Object.prototype) {
+    if (matchesKeys(result, ['message_id']) && isNativeMessageId(result.message_id) &&
+        result.message_id !== sourceId && !containsSecret(result.message_id)) {
+      return finish('submitted', 'provider_status_absent', result.message_id);
+    }
+    if (matchesKeys(result, []) || (matchesKeys(result, ['errmsg']) && result.errmsg === '')) {
+      return finish('unknown', 'provider_status_absent');
+    }
   }
   if (!isRecord(result) || !Number.isSafeInteger(result.ret) ||
       (result.success !== undefined && typeof result.success !== 'boolean') ||
@@ -57,7 +60,8 @@ export function classifySendResult(result, sourceId, containsSecret, onClassifie
   const accepted = result.ret === 0;
   if ((result.success !== undefined && result.success !== accepted) ||
       (result.errcode != null && (result.errcode === 0) !== accepted) ||
-      (accepted && ((result.errmsg !== undefined && result.errmsg !== '') || hasUndocumentedStatus(result, sendStatusFields)))) {
+      (accepted && result.errmsg !== undefined && result.errmsg !== '') ||
+      (!accepted && isNativeMessageId(result.message_id)) || hasUndocumentedStatus(result, sendStatusFields)) {
     return finish('unknown', 'contradictory_status');
   }
   if (!accepted) return finish('failed', 'provider_rejected');

@@ -1,0 +1,20 @@
+[Unit]
+Description=DotBridge proactive-dispatch
+Wants=network-online.target
+After=network-online.target dotbridge-api.service
+
+[Service]
+Type=simple
+User=dotbridge
+Group=dotbridge
+WorkingDirectory=/home/dotbridge/dotbridge
+EnvironmentFile=/home/dotbridge/.config/dotbridge/proactive.env
+LoadCredential=proactive-dispatch-key:/home/dotbridge/.config/dotbridge/credentials/proactive-dispatch-key
+ExecStart=/usr/bin/node offline/ilink/proactive-dispatch.mjs --dispatch-proactive
+UMask=0077
+NoNewPrivileges=true
+Restart=on-failure
+RestartSec=10s
+
+[Install]
+WantedBy=multi-user.target

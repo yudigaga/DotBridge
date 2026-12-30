@@ -1,0 +1,19 @@
+[Unit]
+Description=DotBridge api
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=dotbridge
+Group=dotbridge
+WorkingDirectory=/home/dotbridge/dotbridge
+EnvironmentFile=/home/dotbridge/.config/dotbridge/api.env
+ExecStart=/usr/bin/node runtime/main.mjs
+UMask=0077
+NoNewPrivileges=true
+Restart=on-failure
+RestartSec=10s
+
+[Install]
+WantedBy=multi-user.target

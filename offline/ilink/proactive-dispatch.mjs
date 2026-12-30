@@ -11,6 +11,7 @@ import { openQrCredentialStore } from './credential-store.js';
 import { createOneShotSender } from './once-adapter.js';
 import { openOwnerContext } from './owner-context.mjs';
 import { isTrustedUnit } from './proactive-host-security.mjs';
+import { IlinkSendError } from './reply-diagnostics.js';
 import { classifySendResult } from './send-result.js';
 
 const unit = 'dotbridge-proactive-dispatch.service';
@@ -26,6 +27,7 @@ const maxTextBytes = 4096;
 const requestTimeoutMs = 12_000;
 const jobTimeoutMs = 5 * 60_000;
 const idleMs = 3_000;
+const submittedMs = 500;
 const unavailableMs = 10_000;
 
 export function createProactiveDispatchRequest({ origin, trustedOrigin, dispatchKey, request = fetch } = {}) {
@@ -111,46 +113,63 @@ export async function dispatchProactiveOnce({
 
   const { requestId, claimToken, bindingFingerprint } = job;
   const ref = { requestId, claimToken, bindingFingerprint };
-  async function report(outcome) {
+  async function report(outcome, reason, providerReceiptDigest) {
+    const disposition = { outcome, reason, ...(providerReceiptDigest && { providerReceiptDigest }) };
+    const requestDigest = createHash('sha256').update(requestId).digest('hex');
+    let reported = false;
     try {
-      const response = await api(result, { ...ref, outcome }, signal);
-      if (response.status === 204) return { outcome };
-      await response.body?.cancel().catch(() => {});
+      const response = await api(result, { ...ref, ...disposition }, signal);
+      reported = response.status === 204;
+      if (!reported) await response.body?.cancel().catch(() => {});
     } catch { /* A reporting failure never schedules the same attempt again. */ }
-    return { outcome: 'pending_confirmation' };
+    return { ...disposition, requestDigest, at: now(), reported };
   }
 
   const checked = await currentContext(bindings, stateParent, now);
-  if (!samePairing(initial, checked) || !jobTime(job.expiresAt, now()) || signal?.aborted) return report('cancelled');
+  if (!samePairing(initial, checked) || !jobTime(job.expiresAt, now()) || signal?.aborted) {
+    return report('cancelled', 'local_recheck_failed');
+  }
   try {
     const response = await api(check, ref, signal);
     if (response.status !== 204) {
       await response.body?.cancel().catch(() => {});
-      return { outcome: 'pending_confirmation' };
+      return report('cancelled', 'check_rejected');
     }
   } catch {
-    return { outcome: 'pending_confirmation' };
+    return report('cancelled', 'check_unavailable');
   }
 
   // A successful check irreversibly spends the API attempt, even if local revalidation blocks delivery.
   const live = await currentContext(bindings, stateParent, now);
   if (!samePairing(checked, live) || !jobTime(job.expiresAt, now()) || signal?.aborted) {
-    return { outcome: 'pending_confirmation' };
+    return report('cancelled', 'local_recheck_failed');
   }
   const { botToken, scannerId } = live.qr;
   const { contextToken } = live.context;
   const send = createOneShotSender({ request });
-  let outcome = 'pending_confirmation';
   try {
     const supplied = await send({ botToken, signal, body: { msg: {
       from_user_id: '', to_user_id: scannerId, client_id: randomUUID(), message_type: 2, message_state: 2,
       context_token: contextToken, item_list: [{ type: 1, text_item: { text: job.text } }],
     } } });
-    const classified = classifySendResult(supplied, undefined, (id) => id.includes(contextToken) || id.includes(botToken));
-    if (classified.outcome === 'failed') outcome = 'rejected';
-    if (classified.outcome === 'submitted' && supplied.ret === 0) outcome = 'submitted';
-  } catch { /* Missing provider acknowledgement remains pending. */ }
-  return report(outcome);
+    let reason;
+    const classified = classifySendResult(supplied, undefined, (id) => id.includes(contextToken) || id.includes(botToken),
+      (_, code) => { reason = code; });
+    if (classified.outcome === 'failed') return report('rejected', reason);
+    if (classified.outcome !== 'submitted') {
+      return report('pending_confirmation', reason);
+    }
+    const receipt = classified.replyId && createHash('sha256')
+      .update(JSON.stringify([bindingFingerprint, requestId, classified.replyId])).digest('hex');
+    return report('submitted', reason, receipt);
+  } catch (error) {
+    return report('pending_confirmation', error instanceof IlinkSendError ? error.code : 'unclassified');
+  }
+}
+
+export function proactivePollDelay({ outcome, reported }) {
+  if (outcome === 'context_unavailable' || outcome === 'claim_unavailable') return unavailableMs;
+  return outcome === 'submitted' && reported ? submittedMs : idleMs;
 }
 
 export async function runProactiveDispatchCli({
@@ -180,8 +199,7 @@ export async function runProactiveDispatchCli({
       if (tick.outcome !== 'idle' && (tick.outcome !== previous ||
           ['submitted', 'rejected', 'cancelled', 'pending_confirmation'].includes(tick.outcome))) emit(tick);
       previous = tick.outcome;
-      const unavailable = tick.outcome === 'context_unavailable' || tick.outcome === 'claim_unavailable';
-      await pause(unavailable ? unavailableMs : idleMs, undefined, { signal });
+      await pause(proactivePollDelay(tick), undefined, { signal });
     }
     return 0;
   } catch {

@@ -25,6 +25,7 @@ test('bound auto text can reply with or without a usable quote', { timeout: 45_0
 
   async function finishReply(eventId, text, replyId) {
     assert.equal((await rpc('queue_personal_reply', { eventId, text })).structuredContent.outcome, 'reply_queued');
+    await until(async () => (await (await fixture.eventStatus(eventId)).json()).eventState === 'accepted');
     const claim = await fixture.request('/personal/replies/claim', jsonPost({}, adapter));
     assert.equal(claim.status, 200);
     const scope = { eventId, claimId: (await claim.json()).claimId };

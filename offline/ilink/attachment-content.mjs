@@ -136,3 +136,30 @@ const originalImageNames = ['image.jpg', 'image.png', 'image.gif', 'image.webp',
 export function ownerImageName(bytes) {
   return originalImageNames.find(name => matchesAttachmentContent(commonAttachmentType(name), bytes)) ?? null;
 }
+
+// A shared ISO container brand alone cannot distinguish a video from an audio attachment.
+export function isNativeMp4(byteCount, read) {
+  const { brands } = mediaContainer(byteCount, read);
+  if (!brands.some(brand => bmffBrands.has(brand) && brand !== 'M4A ' && brand !== 'qt  ')) return false;
+  const path = ['moov', 'trak', 'mdia', 'hdlr'];
+  let remaining = 4096;
+  function containsTrack(offset, end, depth) {
+    while (offset + 8 <= end && remaining-- > 0) {
+      const box = read(offset, Math.min(end - offset, 28));
+      let size = box.readUInt32BE(0);
+      const header = size === 1 ? 16 : 8;
+      if (box.length < header) return false;
+      if (size === 1) size = Number(box.readBigUInt64BE(8));
+      else if (size === 0) size = end - offset;
+      if (size < header || size > end - offset) return false;
+      if (box.toString('latin1', 4, 8) === path[depth]) {
+        if (depth === path.length - 1) {
+          if (size >= header + 12 && box.toString('latin1', header + 8, header + 12) === 'vide') return true;
+        } else if (containsTrack(offset + header, offset + size, depth + 1)) return true;
+      }
+      offset += size;
+    }
+    return false;
+  }
+  return containsTrack(0, byteCount, 0);
+}

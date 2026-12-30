@@ -6,7 +6,8 @@ const outcomes = new Map(Object.entries({
   probe: ['ready'],
   poll: ['started', 'empty', 'completed', 'timed_out', 'cancelled', 'input_invalid', 'transport_failed',
     'transport_rejected', 'body_too_large', 'json_invalid', 'response_invalid', 'batch_invalid', 'account_cooldown'],
-  shape: ['text', 'image', 'image_without_media', 'file', 'file_without_media', 'multiple_items', 'unknown_item', 'invalid_items'],
+  shape: ['text', 'voice', 'image', 'image_without_media', 'file', 'file_without_media',
+    'video', 'video_without_media', 'multiple_items', 'unknown_item', 'invalid_items'],
   owner: ['route_rejected', 'envelope_time_rejected'],
   text: ['accepted', 'source_rejected', 'context_unavailable', 'pairing_message', 'duplicate', 'project_rejected',
     'intake_unavailable', 'intake_rejected'],
@@ -30,7 +31,9 @@ export function ownerIngressShape(items) {
   const item = items[0];
   if (item?.type === 1) return 'text';
   if (item?.type === 2) return item.image_item?.media ? 'image' : 'image_without_media';
+  if (item?.type === 3) return 'voice';
   if (item?.type === 4) return item.file_item?.media ? 'file' : 'file_without_media';
+  if (item?.type === 5) return item.video_item?.media ? 'video' : 'video_without_media';
   return 'unknown_item';
 }
 
@@ -57,7 +60,7 @@ function mediaBudgetDiagnostic(mediaEvents, emit) {
     emitDiagnostic(emit, phase, outcome, count);
   };
   report.beginMedia = shape => {
-    if (!remaining || shape === 'text' || !outcomes.get('shape').has(shape)) return undefined;
+    if (!remaining || shape === 'text' || shape === 'voice' || !outcomes.get('shape').has(shape)) return undefined;
     remaining--;
     const observed = new Set();
     return (phase, outcome) => {

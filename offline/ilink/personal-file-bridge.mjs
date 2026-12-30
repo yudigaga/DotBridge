@@ -48,7 +48,8 @@ function eligibleInbound(message, binding, startedAt, now, ownerFiles) {
   const [item] = message.item_list;
   return isRecord(item) && item.is_completed !== false && !Object.hasOwn(item, 'ref_msg') &&
     (item.type === 4 && (ownerFiles ? commonAttachmentType(item.file_item?.file_name) : isAttachmentName(item.file_item?.file_name)) ||
-      item.type === 2 && isRecord(item.image_item));
+      item.type === 2 && isRecord(item.image_item) ||
+      ownerFiles && item.type === 5 && isRecord(item.video_item));
 }
 
 function imageName(bytes) {
@@ -92,7 +93,7 @@ export function createPersonalFileBridge({
       receiving.add(reception);
       key = reception;
       const [item] = message.item_list;
-      const declaredName = item.type === 4 ? item.file_item.file_name : null;
+      const declaredName = item.type === 4 ? item.file_item.file_name : item.type === 5 ? 'video.mp4' : null;
       if (ownerFiles && declaredName && !expected && typeof stageOriginalFile === 'function') {
         const authorized = async () => stillPaired(first, paired(await loadPairing())) && !signal?.aborted &&
           Boolean(eligibleInbound(message, first.binding, startedAt, acceptedAt, ownerFiles));
@@ -118,35 +119,45 @@ export function createPersonalFileBridge({
     if (typeof readApprovedFile !== 'function') return { outcome: 'native_attachment_unavailable' };
     if (typeof id !== 'string' || !approvalIdPattern.test(id) || signal?.aborted) return { outcome: 'rejected' };
     let consumed = false;
+    let ownedOriginal;
+    const reject = code => {
+      emitReplyDiagnostic(diagnostic, 'attachment_peer', 'rejected', code);
+      return { outcome: 'rejected' };
+    };
     try {
       const first = paired(await loadPairing());
-      if (!first) return { outcome: 'rejected' };
+      if (!first) return reject('binding_mismatch');
       const approved = await readApprovedFile(id);
+      if (approved === null) return { outcome: 'rejected' };
       if (!matchesKeys(approved, approvalKeys) || approved.kind !== 'owner-native-file' || approved.id !== id ||
-          approved.bindingKey !== first.bindingKey) return { outcome: 'rejected' };
+          approved.bindingKey !== first.bindingKey) return reject('original_unavailable');
       const { name, sha256: expectedDigest, expiresAt, bytes: source } = approved;
-      if (!isAttachmentName(name, { allowApk: eventArtifacts }) || !Number.isSafeInteger(expiresAt) ||
+      if (!isAttachmentName(name, { allowApk: eventArtifacts, allowMp4: selected }) || !Number.isSafeInteger(expiresAt) ||
           !Buffer.isBuffer(source) || source.length === 0 ||
           expiresAt - now() > (selected ? selectedHandoffBudgetMs(source.length) : approvalMaxAgeMs) ||
-          source.length > (selected ? selectedOriginalBytes : fileLimit)) return { outcome: 'rejected' };
+          source.length > (selected ? selectedOriginalBytes : fileLimit)) return reject('original_mismatch');
       if (expectedAttachment !== undefined &&
-          (expectedAttachment?.name !== name || expectedAttachment?.sha256 !== expectedDigest)) return { outcome: 'rejected' };
-      const bytes = Buffer.from(source);
-      if (sha256(bytes) !== expectedDigest) return { outcome: 'rejected' };
+          (expectedAttachment?.name !== name || expectedAttachment?.sha256 !== expectedDigest)) return reject('original_mismatch');
+      // Take exclusive ownership of a large private original without keeping a second copy.
+      if (selected && source.length > fileLimit && source.length === source.buffer.byteLength) {
+        ownedOriginal = Buffer.from(source.buffer.transfer());
+      }
+      const bytes = ownedOriginal ?? Buffer.from(source);
+      if (sha256(bytes) !== expectedDigest) return reject('original_mismatch');
       const context = await loadContext();
       const eligible = async () => (stillAuthorized === undefined ||
         typeof stillAuthorized === 'function' && await stillAuthorized() === true) &&
         stillPaired(first, paired(await loadPairing())) && outboundContext(context, first.binding, now()) &&
         expiresAt > now() && !signal?.aborted;
-      if (!await eligible()) return { outcome: 'rejected' };
+      if (!await eligible()) return reject('authorization_rejected');
       const ref = { bindingKey: first.bindingKey, direction: 'outbound', id };
       if (store.has(ref)) return { outcome: 'duplicate' };
       let captured;
-      if (selected && bytes.length > fileLimit) {
+      if (selected && (bytes.length > fileLimit || /\.mp4$/iu.test(name))) {
         captured = store.claimSelected({ bindingKey: first.bindingKey, id, name, bytes });
-        if (!captured) return { outcome: 'rejected' };
+        if (!captured) return reject('store_rejected');
       } else {
-        if (!store.park({ ...ref, name, bytes })) return { outcome: 'rejected' };
+        if (!store.park({ ...ref, name, bytes })) return reject('store_rejected');
         captured = store.consumeOutbound({ bindingKey: first.bindingKey, id });
       }
       if (!captured) return { outcome: 'duplicate' };
@@ -166,6 +177,7 @@ export function createPersonalFileBridge({
       });
       return { outcome: ['submitted', 'rejected', 'unknown'].includes(result?.outcome) ? result.outcome : 'unknown' };
     } catch { return { outcome: consumed ? 'unknown' : 'rejected' }; }
+    finally { ownedOriginal?.fill(0); }
   }
 
   return { receive, sendApproved };

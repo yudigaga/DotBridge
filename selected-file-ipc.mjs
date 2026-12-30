@@ -100,7 +100,7 @@ export function createPeerFileProtocol({ handoff, readApprovedIntent, submitEven
           try {
             outcome = (await submitEventAttachment(scope, { signal: operation }))?.outcome;
           } finally {
-            // The underlying Peer owns durable consumption. Only the in-memory original is discarded here.
+            // The API cleans up its checkpoint after recording the submission outcome.
             handoff.discard(scope);
           }
         } catch {
@@ -241,7 +241,7 @@ export function createSeoulSelectedFileSubmit({ enabled = false, directory, sign
 }
 
 export async function openSeoulSelectedFilePeer({ enabled = false, directory, readApprovedIntent, submitEventAttachment, hasContext,
-  submitOnce, signal, now } = {}) {
+  submitOnce, checkpoint, signal, now } = {}) {
   if (enabled !== true) return null;
   if (typeof readApprovedIntent !== 'function' || signal?.aborted ||
       (submitOnce !== undefined && typeof submitOnce !== 'function')) throw refused();
@@ -252,7 +252,7 @@ export async function openSeoulSelectedFilePeer({ enabled = false, directory, re
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
   }
-  const handoff = createPickedFileHandoff({ enabled, readApprovedIntent, signal, now });
+  const handoff = createPickedFileHandoff({ enabled, readApprovedIntent, checkpoint, signal, now });
   let ready = false;
   const server = createPeerFileProtocol({ handoff, readApprovedIntent, submitEventAttachment, hasContext, signal, now, ready: () => ready });
   let bound, closing;

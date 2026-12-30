@@ -182,10 +182,10 @@ test('the signed owner probe receives a receipt while independent proactive disp
       providerStarted.resolve();
       await releaseProvider.promise;
     }
-    return new Response(sent.length === 1 ? '{"ret":0}' : '{}', { status: 200 });
+    return new Response(sent.length === 1 ? '{"message_id":"1000"}' : '{}', { status: 200 });
   };
-  const work = () => dispatcher.dispatchProactiveOnce({
-    stateParent, origin, trustedOrigin: origin, dispatchKey: config.keys.proactiveDispatch, request: provider,
+  const work = (request = provider) => dispatcher.dispatchProactiveOnce({
+    stateParent, origin, trustedOrigin: origin, dispatchKey: config.keys.proactiveDispatch, request,
   });
   const rpc = (method, params, token) => fetcher('/mcp', jsonPost({
     jsonrpc: '2.0', id: ++requestNumber, method, params,
@@ -250,7 +250,10 @@ test('the signed owner probe receives a receipt while independent proactive disp
     releaseProvider.resolve();
     await running;
   }
-  assert.equal((await extract(await call('get_personal_proactive_status', { requestId: submit.requestId }, verified))).status, 'submitted');
+  const accepted = await extract(await call('get_personal_proactive_status', { requestId: submit.requestId }, verified));
+  assert.equal(accepted.status, 'submitted');
+  assert.equal(accepted.reason, 'provider_status_absent');
+  assert.ok(Number.isSafeInteger(accepted.recordedAt));
   assert.equal((await extract(await call('queue_personal_proactive', submit, verified))).status, 'submitted');
   await work();
   assert.equal(sent.length, 1);
@@ -261,11 +264,28 @@ test('the signed owner probe receives a receipt while independent proactive disp
   const uncertain = { requestId: 'fixture-saved-task.run-002', text: '合成定时任务后续结果' };
   assert.equal((await extract(await call('queue_personal_proactive', uncertain, verified))).status, 'queued');
   await work();
-  assert.equal((await extract(await call('get_personal_proactive_status', { requestId: uncertain.requestId }, verified))).status,
-    'pending_confirmation');
+  const pending = await extract(await call('get_personal_proactive_status', { requestId: uncertain.requestId }, verified));
+  assert.equal(pending.status, 'pending_confirmation');
+  assert.equal(pending.reason, 'provider_status_absent');
   await stop();
   await boot();
+  assert.deepEqual(await extract(await call('get_personal_proactive_status', { requestId: uncertain.requestId }, verified)), pending);
   assert.equal((await extract(await call('queue_personal_proactive', uncertain, verified))).status, 'pending_confirmation');
+  await work();
+  assert.equal(sent.length, 2);
+
+  const cancelled = { requestId: 'fixture-saved-task.run-003', text: '合成定时任务预检查' };
+  assert.equal((await extract(await call('queue_personal_proactive', cancelled, verified))).status, 'queued');
+  const interrupted = await work(async (url, options) => {
+    const response = await provider(url, options);
+    if (url.pathname === '/personal/proactive/check' && response.status === 204) throw new Error('fixture lost check');
+    return response;
+  });
+  assert.equal(interrupted.reported, true);
+  const beforeSend = await extract(await call('get_personal_proactive_status', { requestId: cancelled.requestId }, verified));
+  assert.equal(beforeSend.status, 'cancelled');
+  assert.equal(beforeSend.reason, 'check_unavailable');
+  assert.equal((await extract(await call('queue_personal_proactive', cancelled, verified))).status, 'cancelled');
   await work();
   assert.equal(sent.length, 2);
 });

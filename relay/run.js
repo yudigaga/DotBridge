@@ -146,15 +146,18 @@ export async function runRelay({
   const lifetime = signal ? AbortSignal.any([session, signal]) : session;
   const client = { fetcher, origin, token: relayToken, lifetime };
   let retryMs = idlePollMs;
+  let afterEvent = false;
   const detail = (record) => { if (diagnostics) logger(record); };
 
   logger({ stage: 'session', outcome: 'started' });
   while (!lifetime.aborted) {
     let waitMs = 0;
     let stage = 'claim';
+    const emptyWaitMs = afterEvent ? Math.min(defaultIdlePollMs, idlePollMs) : idlePollMs;
+    afterEvent = false;
     try {
       const job = await claimJob(client);
-      if (!job) waitMs = idlePollMs;
+      if (!job) waitMs = emptyWaitMs;
       else if (job.expiresAt <= Date.now()) detail({ stage, outcome: 'expired', job: job.kind });
       else if (!lifetime.aborted) {
         detail({ stage, outcome: 'accepted', job: job.kind });
@@ -164,6 +167,8 @@ export async function runRelay({
         detail({ stage, outcome: kind, job: job.kind, code, status });
         stage = 'result';
         const workerStatus = await finishJob(client, job, result);
+        // Claim immediately. On a miss, check once after the worker's 300 ms result poll.
+        afterEvent = workerStatus === 204 && job.kind === 'event' && kind === 'http' && status < 300;
         if (!lifetime.aborted) {
           const outcome = workerStatus === 204 ? 'accepted' : workerStatus === undefined ? 'expired' : 'not_active';
           detail({ stage, outcome, job: job.kind, status: workerStatus });

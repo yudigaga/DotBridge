@@ -91,7 +91,7 @@ export function openOwnerOriginalSpool({ db, directory, now, knownLegacy, valida
     WHERE id_digest = ? AND identity IS NOT NULL`);
   const dropPending = db.prepare('DELETE FROM owner_original_files WHERE id_digest = ? AND identity IS NULL');
   const prepare = db.prepare('INSERT INTO owner_original_files VALUES (?, ?, ?, ?, NULL, NULL, ?, ?)');
-  const commit = db.prepare(`UPDATE owner_original_files SET sha256 = ?, identity = ?, expires_at = ?
+  const commit = db.prepare(`UPDATE owner_original_files SET byte_count = ?, sha256 = ?, identity = ?, expires_at = ?
     WHERE id_digest = ? AND binding_key = ? AND identity IS NULL AND expires_at > ?`);
 
   function transaction(work) {
@@ -148,7 +148,7 @@ export function openOwnerOriginalSpool({ db, directory, now, knownLegacy, valida
       return Boolean(key && transaction(() => record.get(key)));
     },
     read,
-    async stage(ref, { name, byteCount, writeOriginal, stillAuthorized }) {
+    async stage(ref, { name, byteCount, writeOriginal, stillAuthorized, nativeVideo = false }) {
       const key = lookup(ref);
       if (!key || !Number.isSafeInteger(byteCount) || byteCount <= eventArtifactBytes || byteCount > inboundOriginalBytes ||
           typeof writeOriginal !== 'function' || typeof stillAuthorized !== 'function') return null;
@@ -179,10 +179,12 @@ export function openOwnerOriginalSpool({ db, directory, now, knownLegacy, valida
           digest.update(bytes);
           written += bytes.length;
         });
-        if (written !== byteCount || amount !== byteCount) return null;
+        // For native video only the padded ciphertext length is known before streaming.
+        if (nativeVideo === true && name === 'video.mp4') byteCount = written;
+        if (!written || written !== byteCount || amount !== byteCount) return null;
         const sha256 = digest.digest('hex');
         const initial = fstatSync(fd, { bigint: true });
-        if (!regular(initial) || initial.size !== BigInt(byteCount) || !validate(fd, name, byteCount, sha256) ||
+        if (!regular(initial) || initial.size !== BigInt(byteCount) || !validate(fd, name, byteCount, sha256, nativeVideo) ||
             await stillAuthorized() !== true || !sameFile(initial, fstatSync(fd, { bigint: true }))) return null;
         fsyncSync(fd);
         closeSync(fd);
@@ -199,7 +201,7 @@ export function openOwnerOriginalSpool({ db, directory, now, knownLegacy, valida
           if (!regular(after) || after.dev !== initial.dev || after.ino !== initial.ino ||
               after.size !== initial.size || after.mtimeNs !== initial.mtimeNs) throw unavailable();
           const expiresAt = at + largeInboundLifetimeMs;
-          if (commit.run(sha256, storedIdentity(after), expiresAt, key, ref.bindingKey, at).changes !== 1) throw unavailable();
+          if (commit.run(byteCount, sha256, storedIdentity(after), expiresAt, key, ref.bindingKey, at).changes !== 1) throw unavailable();
           return { id: ref.id, name, byteCount, sha256, expiresAt };
         });
         saved = result !== null;

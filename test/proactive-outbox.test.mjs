@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { Worker } from 'node:worker_threads';
 
@@ -76,6 +77,38 @@ test('keeps the original grant and suppresses duplicate IDs across different gra
   assert.equal(readFileSync(f.filename).includes(Buffer.from(job.text)), false);
 });
 
+test('terminal insertion and removal of only the matching queued reminders commit together', (t) => {
+  const f = fixture(t);
+  const db = f.open();
+  const prefix = 'wxjob.420cce23-2ab7-4c77-b826-f12f0e677a41.';
+  const progress = { ...job, requestId: prefix + 'progress.0', text: 'private progress text' };
+  const approval = { ...job, requestId: prefix + 'approval.' + 'a'.repeat(64), text: 'private approval text' };
+  const final = { ...job, requestId: prefix + 'final' };
+  const others = [
+    { ...job, requestId: prefix + 'progress.1', grantId: 'differentgrant12' },
+    { ...job, requestId: prefix + 'progress.2', bindingFingerprint: otherBinding },
+    { ...job, requestId: prefix.replace('7a41.', '7a40.') + 'progress.0' },
+    job,
+  ];
+  for (const item of [progress, approval, ...others]) assert.equal(db.enqueue(item).status, 'queued');
+  const audit = new DatabaseSync(f.filename);
+  try {
+    audit.exec(`CREATE TRIGGER interrupt BEFORE UPDATE OF status ON proactive_outbox
+      WHEN NEW.status='cancelled' BEGIN SELECT RAISE(ABORT,'interrupted'); END`);
+    assert.throws(() => db.enqueue(final), /interrupted/u);
+    assert.equal(db.status(reference(final)), null);
+    assert.equal(db.status(reference(progress)).status, 'queued');
+    audit.exec('DROP TRIGGER interrupt');
+    assert.equal(db.enqueue(final).status, 'queued');
+    for (const item of [progress, approval]) {
+      assert.equal(db.enqueue(item).status, 'cancelled');
+      assert.equal(db.enqueue({ ...item, text: 'different' }).status, 'conflict');
+      assert.equal(audit.prepare('SELECT message_text FROM proactive_outbox WHERE request_id=?').get(item.requestId).message_text, null);
+    }
+  } finally { audit.close(); }
+  for (const item of others) assert.equal(db.status(reference(item)).status, 'queued');
+});
+
 test('commits the one-time provider permit before reporting any disposition', (t) => {
   const f = fixture(t);
   const db = f.open();
@@ -120,6 +153,49 @@ test('restart retains both unknown attempts and claimed work that never began', 
   assert.equal(restarted.finish({ ...first, outcome: 'pending_confirmation' }), true);
   assert.equal(restarted.finish({ ...first, outcome: 'submitted' }), false);
   assert.equal(restarted.claim(bindingFingerprint), null);
+});
+
+test('a pre-send cancellation requires the current permit even if the check response was lost', (t) => {
+  const db = fixture(t).open();
+  for (const begun of [false, true]) {
+    const input = { ...job, requestId: 'before-send-' + begun };
+    db.enqueue(input);
+    const claim = permit(db.claim(bindingFingerprint));
+    if (begun) assert.equal(db.begin(claim), true);
+    const result = { ...claim, outcome: 'cancelled', reason: 'check_unavailable' };
+    assert.equal(db.finish({ ...result, claimToken: '360df8e8-19d4-4efe-9dad-6b86f476e73e' }), false);
+    assert.equal(db.finish({ ...result, bindingFingerprint: otherBinding }), false);
+    assert.equal(db.finish(result), true);
+    assert.equal(db.finish({ ...claim, outcome: 'submitted' }), false);
+    assert.deepEqual(db.status(reference(input)), { status: 'cancelled', reason: result.reason, recordedAt: initialTime });
+    assert.deepEqual(db.enqueue(input), { status: 'cancelled' });
+    assert.equal(db.claim(bindingFingerprint), null);
+  }
+});
+
+test('a verified acknowledgement and its digest commit once with the original request', (t) => {
+  const f = fixture(t);
+  const db = f.open();
+  db.enqueue(job);
+  const claim = permit(db.claim(bindingFingerprint));
+  const receipt = { ...claim, outcome: 'submitted', reason: 'provider_status_absent', providerReceiptDigest: 'c'.repeat(64) };
+  assert.equal(db.finish(receipt), false);
+  assert.equal(db.begin(claim), true);
+  assert.equal(db.finish({ ...receipt, providerReceiptDigest: undefined }), false);
+  assert.equal(db.finish({ ...receipt, providerReceiptDigest: '123456789' }), false);
+  assert.equal(db.finish({ ...receipt, reason: job.text }), false);
+  assert.equal(db.finish({ ...receipt, outcome: 'pending_confirmation' }), false);
+  assert.equal(db.finish(receipt), true);
+  assert.equal(db.finish(receipt), false);
+  f.close(db);
+  const restarted = f.open();
+  assert.deepEqual(restarted.status(reference(job)), { status: 'submitted', reason: receipt.reason, recordedAt: initialTime });
+  assert.equal(restarted.claim(bindingFingerprint), null);
+  const inspection = new DatabaseSync(f.filename, { readOnly: true });
+  try {
+    assert.equal(inspection.prepare('SELECT provider_receipt_digest FROM proactive_results WHERE request_id = ?')
+      .get(job.requestId).provider_receipt_digest, receipt.providerReceiptDigest);
+  } finally { inspection.close(); }
 });
 
 test('revocation before begin permanently cancels the job and rejection after begin is terminal', (t) => {

@@ -26,6 +26,56 @@ const fixture = (now, attributes) => ({ ...binding, eventId: randomUUID(), fileN
   byteCount: 100 * MiB, sha256: 'c'.repeat(64), expiresAt: now + 30 * 60_000, ...attributes });
 const request = token => new Request('http://127.0.0.1', { headers: { authorization: `Bearer ${token}` } });
 
+test('selected egress reports bounded pre-transport failure stages without exposing the selected file', async t => {
+  const pairing = { pairingId: randomUUID(), botId: 'fixture-bot', scannerId: 'fixture-owner', botToken: 'fixture-secret' };
+  const owner = ownerPeerBinding({ accountId: pairing.botId, botId: pairing.botId, senderId: pairing.scannerId });
+  const bindingKey = ownerAttachmentBindingKey(pairing);
+  const bytes = Buffer.from('synthetic file contents');
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const selection = { eventId: randomUUID(), fileId: 'fixture-file', versionId: 'sha256-' + sha256,
+    grantId: binding.grantId, subscriptionId: binding.subscriptionId };
+  const record = { ...selection, bindingKey, sourceId: binding.sourceId, approvalId: 'fixture-approval',
+    name: 'synthetic.pdf', byteCount: bytes.length, sha256, expiresAt: Date.now() + 60_000 };
+  const original = { fileId: selection.fileId, versionId: selection.versionId, bytes };
+  let intent = record;
+  let file = original;
+  let active = true;
+  const logs = [];
+  const egress = createPeerAttachmentEgress({
+    loadPairing: () => pairing, readActiveSubscription: () => active ? binding.subscriptionId : null,
+    store: { has: () => false, park: () => null, consumeOutbound: () => assert.fail('unexpected file claim') },
+    xiaozhiReturn: { readIntent: () => intent, readOriginal: () => file, submitOnce: () => assert.fail('unexpected submit') },
+    request: () => assert.fail('unexpected provider call'),
+  });
+  t.after(() => egress.close());
+  const check = async (code, overrides = {}) => {
+    logs.length = 0;
+    const result = await egress.sendEventAttachment({ ...selection, binding: owner, stillAuthorized: () => true, ...overrides },
+      { diagnostic: row => logs.push(row) });
+    assert.equal(result.outcome, 'rejected');
+    assert.ok(logs.some(row => row.stage === 'attachment_peer' && row.outcome === 'rejected' && row.code === code));
+    assert.doesNotMatch(JSON.stringify(logs), /fixture|synthetic|[a-f0-9]{64}/u);
+  };
+  active = false;
+  await check('subscription_unavailable');
+  active = true;
+  await check('binding_mismatch', { binding: { ...owner, senderId: 'other' } });
+  intent = null;
+  await check('intent_unavailable');
+  intent = { ...record, name: 'synthetic.apk' };
+  await check('apk_verifier_unavailable');
+  intent = record;
+  await check('owner_context_rejected');
+  assert.ok(await egress.rememberReplyContext({ ...selection, sourceId: record.sourceId, binding: owner,
+    observedAt: Date.now(), contextToken: 'fixture-context' }));
+  file = null;
+  await check('original_unavailable');
+  file = { ...original, bytes: Buffer.alloc(bytes.length) };
+  await check('original_mismatch');
+  file = original;
+  await check('store_rejected');
+});
+
 test('100 MiB changes the selected-file capacity while owner and image authorization stays bounded', async t => {
   const now = 100_000_000;
   const db = new DatabaseSync(':memory:');
@@ -55,22 +105,32 @@ test('100 MiB changes the selected-file capacity while owner and image authoriza
   assert.equal(api.claim(secondPermit), true);
 });
 
-test('100 MiB crosses the selected API, private IPC and encrypted Peer upload with one native acceptance', { timeout: 60_000 }, async t => {
+test('100 MiB resumes after lost ACKs 1 and 799 and a restart before one encrypted Peer submission', { timeout: 90_000 }, async t => {
   const pairing = { pairingId: randomUUID(), botId: 'fixture-bot', scannerId: 'fixture-owner', botToken: 'fixture-secret' };
   const bindingKey = ownerAttachmentBindingKey(pairing);
   const owner = ownerPeerBinding({ accountId: pairing.botId, botId: pairing.botId, senderId: pairing.scannerId });
-  const db = new DatabaseSync(':memory:');
-  t.after(() => db.close());
-  const api = createOwnerAttachmentUpload({ db, role: 'api', bindingKey });
-  const peer = createOwnerAttachmentUpload({ db, role: 'peer', bindingKey });
-  const handoff = createPickedFileHandoff({ enabled: true, readApprovedIntent: peer.readApprovedIntent });
-  t.after(() => handoff.close());
   const storeDirectory = await mkdtemp(join(tmpdir(), 'dotbridge-selected-store-'));
-  let store;
+  const path = join(storeDirectory, 'uploads.sqlite');
+  let db, api, channel, reader, store;
+  function reopen() {
+    channel?.close();
+    db?.close();
+    db = new DatabaseSync(path);
+    db.exec('PRAGMA secure_delete=ON');
+    api = createOwnerAttachmentUpload({ db, role: 'api', bindingKey });
+  }
   t.after(async () => {
+    channel?.close();
+    db?.close();
+    reader?.close();
     store?.close();
     await rm(storeDirectory, { recursive: true, force: true });
   });
+  reopen();
+  reader = new DatabaseSync(path, { readOnly: true });
+  const peer = createOwnerAttachmentUpload({ db: reader, role: 'peer', bindingKey });
+  const handoff = createPickedFileHandoff({ enabled: true, readApprovedIntent: peer.readApprovedIntent, checkpoint: peer.checkpoint });
+  t.after(() => handoff.close());
   store = openPrivateFileStore(storeDirectory, { eventArtifacts: true });
   let parameters, uploads = 0, nativeCalls = 0, originalDigest;
   const logs = [];
@@ -127,12 +187,12 @@ test('100 MiB crosses the selected API, private IPC and encrypted Peer upload wi
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(socketPath, resolve); });
   t.after(() => new Promise(resolve => server.close(resolve)));
   const stager = createPeerFileClient({ socketPath });
-  const channel = createSelectedResultApi({ authority: { ...api, submitEnabled: true }, bindingKey,
+  const connect = () => createSelectedResultApi({ authority: { ...api, submitEnabled: true }, bindingKey,
     loadBinding: () => bindingKey, createStage: options => createSelectedFileIngress({ ...options,
       stageOriginal: stager.stageOriginal, discardOriginal: stager.discardOriginal }),
     createSubmit: () => stager.submit, createContext: () => async () => true,
   });
-  t.after(() => channel.close());
+  channel = connect();
 
   const chunk = Buffer.alloc(attachmentChunkBytes, 65);
   const firstChunk = Buffer.from(chunk);
@@ -147,12 +207,22 @@ test('100 MiB crosses the selected API, private IPC and encrypted Peer upload wi
   assert.ok(ticket);
   const permit = api.readForUpload(request(ticket.uploadToken));
   const { byteCount, sha256, expiresAt, ...selection } = permit;
+  const locator = { eventId: item.eventId, grantId: item.grantId, uploadToken: ticket.uploadToken };
   const chunkBase64 = chunk.toString('base64');
+  assert.equal(byteCount / chunk.length, 800);
   for (let offset = 0; offset < byteCount; offset += chunk.length) {
     const nextOffset = offset + chunk.length;
-    const outcome = await channel.uploadChunk({ eventId: item.eventId, grantId: item.grantId,
-      offset, chunkBase64: offset ? chunkBase64 : firstChunk.toString('base64'), uploadToken: ticket.uploadToken }, () => true);
-    assert.deepEqual(outcome, { outcome: nextOffset === byteCount ? 'staged_not_sent' : 'receiving', nextOffset });
+    const input = { ...locator, offset, chunkBase64: offset ? chunkBase64 : firstChunk.toString('base64') };
+    const ack = { outcome: nextOffset === byteCount ? 'staged_not_sent' : 'receiving', nextOffset };
+    if ([1, 799, 800].includes(nextOffset / chunk.length)) {
+      await channel.uploadChunk(input, () => true);
+      reopen();
+      channel = connect();
+      assert.deepEqual(await channel.uploadProgress(locator, () => true), ack);
+      assert.deepEqual(await channel.uploadChunk({ ...input, chunkBase64: offset ? firstChunk.toString('base64') : chunkBase64 },
+        () => true), { outcome: 'rejected' });
+    }
+    assert.deepEqual(await channel.uploadChunk(input, () => true), ack);
   }
   const received = await handoff.readIntent(selection);
   assert.equal(received.byteCount, selectedOriginalBytes);
@@ -163,6 +233,8 @@ test('100 MiB crosses the selected API, private IPC and encrypted Peer upload wi
   assert.equal(uploads, 2);
   assert.equal(await channel.submitResult(scope, item.sha256, () => true), 'duplicate');
   assert.equal(nativeCalls, 1);
+  assert.equal(db.prepare('SELECT count(*) AS rows FROM owner_attachment_chunks').get().rows, 0);
+  assert.deepEqual(await channel.uploadProgress(locator, () => true), { outcome: 'rejected' });
   assert.ok(logs.some(row => row.code === 'upload_retry_scheduled' && row.httpStatus === 503));
   assert.equal(await handoff.readIntent(selection), null);
 });

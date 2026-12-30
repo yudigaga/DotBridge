@@ -90,12 +90,11 @@ test('known quoted-request declines leave unrelated intake errors visible', asyn
 });
 
 test('a valid native ID-only acceptance reaches the Worker reply cache report', async () => {
-  for (const result of [{ message_id: quotedId }, {}, { message_id: sourceId }]) {
+  for (const result of [{ message_id: quotedId }, {}, { errmsg: '' }, { message_id: sourceId }]) {
     const { adapter, reports, eventId, claimId } = fixture({ sendText: async () => result });
     assert.equal((await adapter.acceptInbound(message())).ok, true);
     await adapter.replyOnce();
-    const expected = result.message_id === quotedId ? { outcome: 'submitted', replyId: quotedId } :
-      result.message_id === undefined ? { outcome: 'submitted' } : { outcome: 'unknown' };
+    const expected = result.message_id === quotedId ? { outcome: 'submitted', replyId: quotedId } : { outcome: 'unknown' };
     assert.deepEqual(reports, [{ eventId, claimId, ...expected }]);
   }
 });

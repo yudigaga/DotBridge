@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import { setImmediate, setTimeout } from 'node:timers/promises';
 
 import { createIlinkAdapter } from '../offline/ilink/adapter.js';
+import { createOneShotSender } from '../offline/ilink/once-adapter.js';
 import { runPeerCli } from '../offline/ilink/peer-run.js';
 import { ownerPeerBinding } from '../wechat/scope.js';
 
@@ -16,7 +17,7 @@ const longText = 'a'.repeat(1599) + '👩🏽‍💻e\u0301\n' + '段'.repeat(14
 
 async function fixture({
   text = longText, binding = peerBinding, allowSend = true, claimDelayMs = 0,
-  eventId = randomUUID(),
+  eventId = randomUUID(), ready = true,
   onSend = async () => ({ ret: 0, message_id: '5678' }),
 } = {}) {
   let now = 1_800_000_000_000;
@@ -58,7 +59,7 @@ async function fixture({
       attempts.push(data);
       return onSend(attempts.length, advance, data);
     },
-    verifyUnknownReplyIsolation() { isolationChecks++; return true; },
+    verifyUnknownReplyIsolation() { isolationChecks++; return ready; },
   });
   assert.deepEqual(await adapter.acceptInbound({}), { ok: true, eventId });
   return { adapter, eventId, claimId, attempts, calls, reports, isolationChecks: () => isolationChecks };
@@ -141,8 +142,8 @@ test('a single reply still retains its confirmed native reply ID', async () => {
   assert.deepEqual(f.reports, [{ eventId: f.eventId, claimId: f.claimId, outcome: 'submitted', replyId: '5678' }]);
 });
 
-for (const [providerResponse, outcome] of [[{ ret: -14 }, 'failed'], [{ metadata: {} }, 'unknown']]) {
-  test(`a ${outcome} middle segment stops the reply and no part is retried`, async () => {
+for (const [providerResponse, outcome] of [[{ ret: -14 }, 'failed'], [{ metadata: {} }, 'unknown'], [{}, 'unknown']]) {
+  test(`a ${outcome} middle segment (${JSON.stringify(providerResponse)}) stops the reply and no part is retried`, async () => {
     const f = await fixture({ onSend: (number) => number === 2 ? providerResponse : { ret: 0 } });
     assert.deepEqual(await f.adapter.replyOnce(), { outcome, reported: true });
     assert.equal(f.attempts.length, 2);
@@ -154,6 +155,20 @@ for (const [providerResponse, outcome] of [[{ ret: -14 }, 'failed'], [{ metadata
     assert.equal(f.calls.filter((path) => path === '/personal/replies/check').length, 1);
   });
 }
+
+test('a missing response body and a failed readiness check cannot release an empty acknowledgement', async () => {
+  const sender = createOneShotSender({ request: async () => new Response(null, { status: 204 }) });
+  const noBody = await fixture({ text: '单段', onSend: (_index, _advance, data) => sender(data) });
+  assert.deepEqual(await noBody.adapter.replyOnce(), { outcome: 'unknown', reported: true });
+  assert.equal(noBody.isolationChecks(), 0);
+  assert.equal(noBody.reports[0].outcome, 'unknown');
+
+  const unavailable = await fixture({ text: '单段', ready: false, onSend: () => ({}) });
+  assert.deepEqual(await unavailable.adapter.replyOnce(), { outcome: 'unknown', reported: false });
+  assert.equal(unavailable.isolationChecks(), 1);
+  assert.equal(unavailable.attempts.length, 1);
+  assert.deepEqual(unavailable.reports, []);
+});
 
 test('a multipart reply does not start a new segment after the claim lease expires', async () => {
   const f = await fixture({ onSend: (_number, advance) => { advance(15_000); return { ret: 0 }; } });

@@ -1,3 +1,7 @@
+import { occurrenceKey, scheduleKey, scheduleProperties, workflowTool, validWorkflowQuery, messageTimeline } from './workflow-status.mjs';
+import { taskRequestId, taskWakeDelay } from './task-notices.mjs';
+import { createAttachmentCommands } from './attachment-commands.mjs';
+import { taskActions, terminalStates, hostIdPattern, hostIdentifier, watchView, parseTaskDecision, formatQuestion } from './task-state.mjs';
 var __defProp = Object.defineProperty;
 var __name = (target, value) => __defProp(target, "name", { value, configurable: true });
 
@@ -5971,6 +5975,7 @@ async function relayRoute(request, env, store, ctx) {
   const relay = mailbox(env);
   if (pathname === "/relay/claim") {
     const response = await claim(env, relay, store);
+    env.DOTBRIDGE_HEALTH.observe("relay");
     // Signing waits for another relay poll. Never await it inside the claim handler or a storage transaction.
     if (response.status === 204 && taskTrackingEnabled(env)) ctx.waitUntil(dispatchTaskWake(env, store));
     return response;
@@ -6253,6 +6258,8 @@ async function resolveReference(reference, binding, lookupReference, now, digest
   }
   const nativeText = inlineText?.trim() ? inlineText : null;
   const id = providerId(reference.svr_id ?? item?.msg_id);
+  if (reference.svr_id !== void 0 && item?.msg_id !== void 0 &&
+      (!id || id !== providerId(item.msg_id))) return deny2("quote_unavailable");
   let stored;
   try {
     if (id && lookupReference) stored = await lookupReference({ ...binding, id, ...projectId !== void 0 ? { projectId } : {} });
@@ -6269,8 +6276,11 @@ async function resolveReference(reference, binding, lookupReference, now, digest
       quote = await verifiedSelection(original ?? nativeText, reference.partial_text, digestQuote, !original);
       if (quote && original && nativeText && nativeText !== original && nativeText !== quote) return deny2("quote_unavailable");
     } else {
-      if (nativeText && original && nativeText !== original) return deny2("quote_unavailable");
-      quote = nativeText ?? original;
+      if (nativeText && original && nativeText !== original) {
+        if (!isOwnerPeer(binding) || projectId !== null || stored.kind !== "own_reply" ||
+            nativeText !== original.replace(/[\r\n]+$/u, "")) return deny2("quote_unavailable");
+      }
+      quote = original ?? nativeText;
     }
     if (!quote?.trim()) return deny2("quote_unavailable");
     return { ok: true, quote, ownReply: Boolean(original && stored.kind === "own_reply") };
@@ -6279,61 +6289,6 @@ async function resolveReference(reference, binding, lookupReference, now, digest
   }
 }
 __name(resolveReference, "resolveReference");
-function attachmentHandoffText(text) {
-  return /(?:交给|转交|交到|交进|交付)/u.test(text) && /(?:附件|文件|原件|日志|压缩包)/u.test(text);
-}
-function attachmentProjectCommand(text) {
-  const prefix = manualPrefix.exec(text)?.[0];
-  const body = prefix ? text.slice(prefix.length) : text;
-  const tag = /^#([\p{L}\p{N}][\p{L}\p{M}\p{N}_().（）-]{0,119})[\p{Zs}\t\r\n，,：:。；;、！!？?]+/u.exec(body);
-  const instruction = tag && body.slice(tag[0].length).trim();
-  return instruction ? { projectLabel: tag[1].normalize("NFC"), instruction } : null;
-}
-function quotedAttachmentProject(text) {
-  return attachmentProjectCommand(text)?.projectLabel ?? null;
-}
-function precedingAttachmentRequest(text) {
-  const command = attachmentProjectCommand(text);
-  if (!command) return null;
-  const match = /^(?:请[\p{Zs}\t]*)?(?:把|将)[\p{Zs}\t]*(?:上边|上面|上方|前面|上述)的?[\p{Zs}\t]*(.+?)[\p{Zs}\t]*(?:一起|一并|全部|都)?[\p{Zs}\t]*(?:发送给|发给|转发给|转交给|交给|交到)[\p{Zs}\t]*(?:这个项目的|项目的)?原会话(?:(?:[\p{Zs}\t]*[，。；,;：:！!]|[\p{Zs}\t]*(?=分析|排查|定位|核对|检查|处理|复查|进行|做|看看))[^\r\n]*)?$/u.exec(command.instruction);
-  const counts = match && attachmentCounts(match[1]);
-  return counts ? { projectLabel: command.projectLabel, counts } : null;
-}
-function routedAttachmentCounts(text) {
-  const command = attachmentProjectCommand(text);
-  const match = /^(?:请[\p{Zs}\t]*)?(?:把|将)[\p{Zs}\t]*(?:上边|上面|上方|前面|上述)的?[\p{Zs}\t]*(.+?)[\p{Zs}\t]*(?:[，,][\p{Zs}\t]*)?(?:一起|一并|全部|都)?[\p{Zs}\t]*(?:发送给|发给|转发给|转交给|交给|交到)[\p{Zs}\t]*\S/u.exec(command?.instruction ?? text);
-  return match ? attachmentCounts(match[1]) : null;
-}
-function routedQuotedHandoff(text) {
-  if (/(?:交给|转交|发给|发送给|交到|交付)/u.test(text)) return true;
-  const body = text.replace(/^#传送门(?=$|[\p{Zs}\t，,。；;：:！!])/u, "");
-  return body.split(/[，,。；;：:！？!?\r\n]+/u).some(clause => {
-    const intent = /^(?:(?:请|麻烦)[\p{Zs}\t]*)?(?:(?:把|将|用)[\p{Zs}\t]*(?:(?:上面的|刚才的|引用的|这份|这个|这张)[\p{Zs}\t]*)?(?:文件|附件|原件|日志|压缩包|图片|照片|截图|表格)[\p{Zs}\t]*)?(?:(?:将|再|直接)[\p{Zs}\t]*)?给[\p{Zs}\t]*(\S.*?)(?:分析|排查|定位|核对|检查|处理|复查)(?:一下)?$/u.exec(clause.trim());
-    return intent && !["我", "我们"].includes(intent[1].trim());
-  });
-}
-function attachmentCounts(description) {
-  const counts = { archive: 0, image: 0, file: 0 };
-  const digits = "零一二三四五六七八九";
-  for (const term of description.split(/[\p{Zs}\t]*(?:和|与|及|、|，|,)[\p{Zs}\t]*/u)) {
-    const part = /^([0-9０-９一二两三四五六七八九十]+)[\p{Zs}\t]*(?:(?:个|份)[\p{Zs}\t]*(日志|压缩包|文件)|(?:张|幅)[\p{Zs}\t]*(图片|照片|截图))$/u.exec(term);
-    if (!part) return null;
-    const kind = part[2] === "文件" ? "file" : part[2] ? "archive" : "image";
-    const number = part[1].normalize("NFKC").replaceAll("两", "二");
-    const chinese = /^([一二三四五六七八九]?)十([一二三四五六七八九]?)$/u.exec(number);
-    const count = /^[1-9][0-9]*$/u.test(number) ? Number(number) : chinese
-      ? 10 * (chinese[1] ? digits.indexOf(chinese[1]) : 1) + (chinese[2] ? digits.indexOf(chinese[2]) : 0)
-      : number.length === 1 ? digits.indexOf(number) : -1;
-    if (counts[kind] || !Number.isSafeInteger(count) || count < 1 || count >= MAX_ACTIVE) return null;
-    counts[kind] = count;
-  }
-  const count = counts.archive + counts.image + counts.file;
-  return count > 0 && count < MAX_ACTIVE ? counts : null;
-}
-function nextAttachmentIntake(text) {
-  const match = /^#([\p{L}\p{N}][\p{L}\p{M}\p{N}_().（）-]{0,119}) +(?:请[ \t]*)?(?:把|将)?[ \t]*(?:下(?:一)?(?:份|个)|接下来(?:要)?发的)(附件|文件|原件|日志|压缩包)[ \t]*(?:交给|转交给|交到)[ \t]*(?:这个项目的|项目的)?原会话[。！! \t]*$/u.exec(text);
-  return match ? { projectLabel: match[1], archiveOnly: ["日志", "压缩包"].includes(match[2]) } : null;
-}
 async function normalizeWechatInbound({ mode, binding, delivery, lookupReference, now = Date.now(), digestQuote = weixinQuoteChecksum, projects, ownerCommandTransport = false, attachmentReference = null, quoteProjectLabel = null, precedingFiles = false, routedAttachmentRequest = false, preserveAttachmentRequest = false }) {
   if (mode !== "manual" && mode !== "auto") return deny2("forwarding_off");
   if (!isRecord(binding)) return deny2("binding_unavailable");
@@ -6389,7 +6344,8 @@ async function normalizeWechatInbound({ mode, binding, delivery, lookupReference
   if (!reference.ok && !ownerCommand && !quoteUnavailable) return reference;
   if (mode === "manual" && !manualTrigger && !reference.ownReply) return deny2("manual_trigger_required");
   let quote = reference.ok ? reference.quote : null;
-  if (!fits(JSON.stringify({ text, quote }), MAX_PAYLOAD_BYTES)) {
+  const ownContext = ordinaryOwnerText && reference.ownReply && fits(reference.quote,1600) && fits(JSON.stringify({text,quote:null}),MAX_PAYLOAD_BYTES);
+  if (!fits(JSON.stringify({ text, quote }), ownContext ? 4096 : MAX_PAYLOAD_BYTES)) {
     if ((!ownerCommand && !ordinaryOwnerText) || !fits(JSON.stringify({ text, quote: null }), MAX_PAYLOAD_BYTES)) return deny2("payload_too_large");
     quoteUnavailable = ordinaryOwnerText;
     quote = null;
@@ -6397,7 +6353,7 @@ async function normalizeWechatInbound({ mode, binding, delivery, lookupReference
   const scopeKey = scope.map((key) => binding[key]);
   const messageKey = await digestHex("SHA-256", JSON.stringify(peer ? [scopeKey, sourceId] : [...scopeKey, sourceId]));
   return { ok: true, value: { messageKey, sourceId, text, quote, occurredAt,
-    ...projectId !== void 0 ? { projectId } : {}, ...quoteUnavailable ? { quoteUnavailable } : {} } };
+    ...(ownContext && quote ? { ownContext:true } : {}), ...projectId !== void 0 ? { projectId } : {}, ...quoteUnavailable ? { quoteUnavailable } : {} } };
 }
 __name(normalizeWechatInbound, "normalizeWechatInbound");
 
@@ -6488,6 +6444,7 @@ var CLAIM_TTL_MS = 15e3;
 var PREVIOUS_KEY_TTL_MS = 2 * 6e4;
 var MAX_RECORDS = 4096;
 var MAX_ACTIVE = 64;
+const { attachmentHandoffText, quotedAttachmentProject, precedingAttachmentRequest, routedAttachmentCounts, routedQuotedHandoff, nextAttachmentIntake } = createAttachmentCommands(manualPrefix, MAX_ACTIVE);
 var REPLY_CIRCUIT_THRESHOLD = 3;
 var REPLY_CIRCUIT_WINDOW_MS = 5 * 6e4;
 var PERSONAL_CONTENT_MAX_BYTES = 1600;
@@ -6632,6 +6589,12 @@ var PersonalStore = class extends DurableObject {
         last_report INTEGER NOT NULL DEFAULT -1, report_at INTEGER, final_digest TEXT
       ) STRICT;
       CREATE INDEX IF NOT EXISTS personal_task_due ON personal_task_watches(next_due) WHERE state='active';
+      CREATE TABLE IF NOT EXISTS personal_workflow (
+        event_id TEXT PRIMARY KEY REFERENCES personal_events(id) ON DELETE CASCADE,
+        subscription_id TEXT NOT NULL, pairing_key TEXT NOT NULL, accepted_at INTEGER NOT NULL,
+        callback_at INTEGER, receipt_at INTEGER, reply_at INTEGER, bound_at INTEGER,
+        started_at INTEGER, progress_at INTEGER
+      ) STRICT;
       CREATE TABLE IF NOT EXISTS personal_task_sources (
         event_id TEXT PRIMARY KEY REFERENCES personal_events(id) ON DELETE CASCADE,
         pairing_key TEXT NOT NULL, subscription_id TEXT NOT NULL, outer_digest TEXT NOT NULL,
@@ -6646,9 +6609,25 @@ var PersonalStore = class extends DurableObject {
         request_id TEXT PRIMARY KEY, watch_id TEXT NOT NULL REFERENCES personal_task_watches(watch_id) ON DELETE CASCADE,
         body TEXT NOT NULL, expires_at INTEGER NOT NULL
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS personal_task_confirmations (
+        watch_id TEXT PRIMARY KEY REFERENCES personal_task_watches(watch_id) ON DELETE CASCADE,
+        scope_digest TEXT NOT NULL, submitted_at INTEGER, decision TEXT,
+        confirmation_event_id TEXT UNIQUE REFERENCES personal_events(id) ON DELETE CASCADE
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS personal_task_question_numbers (
+        number INTEGER PRIMARY KEY AUTOINCREMENT,
+        watch_id TEXT UNIQUE NOT NULL REFERENCES personal_task_confirmations(watch_id) ON DELETE CASCADE
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS personal_task_decisions (
+        event_id TEXT PRIMARY KEY REFERENCES personal_task_sources(event_id) ON DELETE CASCADE,
+        handled INTEGER NOT NULL DEFAULT 0
+      ) STRICT;
     `);
     if (!this.#sql("PRAGMA table_info(personal_inbound_handoff_routes)").toArray().some(({ name }) => name === "outer_digest")) {
       this.#sql("ALTER TABLE personal_inbound_handoff_routes ADD COLUMN outer_digest TEXT");
+    }
+    if (!this.#sql("PRAGMA table_info(personal_task_watches)").toArray().some(({ name }) => name === "finished_at")) {
+      this.#sql("ALTER TABLE personal_task_watches ADD COLUMN finished_at INTEGER");
     }
     const handoffColumns = this.#sql("PRAGMA table_info(personal_attachment_handoffs)").toArray();
     if (!handoffColumns.some(({ name }) => name === "project_label")) {
@@ -6773,7 +6752,7 @@ var PersonalStore = class extends DurableObject {
       WHERE singleton = 1
     `, now);
   }
-  #expire(now) {
+  #expire(now, expiredStages) {
     const state = this.#state();
     const expired = state.subscription_id && state.expires_at <= now;
     if (expired) this.#clearSubscription(now);
@@ -6806,15 +6785,21 @@ var PersonalStore = class extends DurableObject {
       WHERE active = 1 AND reply_state IN ('sending', 'submitting', 'isolation_pending', 'isolation_confirmed') AND reply_lease <= ?
       RETURNING id
     `, now).toArray();
+    for (const { id } of expiredEvents) expiredStages.push([id, "callback", "claim_expired"]);
+    for (const { id } of expiredReplies) expiredStages.push([id, "reply", "claim_expired"]);
     if (expiredEvents.some(({ id }) => !this.#row("SELECT 1 FROM personal_attachment_events WHERE event_id = ?", id)) || expiredReplies.length) this.#pause(now);
-    this.#sql(`
+    const expiredPayloads = this.#sql(`
       UPDATE personal_events SET event_state = CASE event_state WHEN 'queued' THEN 'expired' WHEN 'sending' THEN 'unknown' ELSE event_state END,
         reply_state = CASE reply_state WHEN 'queued' THEN 'expired' WHEN 'sending' THEN 'unknown' WHEN 'submitting' THEN 'unknown'
           WHEN 'isolation_pending' THEN 'unknown' WHEN 'isolation_confirmed' THEN 'unknown' WHEN 'none' THEN 'expired' ELSE reply_state END,
         active = 0, source_id = NULL, text = NULL, quote = NULL, reply_text = NULL,
         event_claim = NULL, event_lease = NULL, reply_claim = NULL, reply_lease = NULL
-      WHERE active = 1 AND payload_until <= ?
-    `, now);
+      WHERE active = 1 AND payload_until <= ? RETURNING id, event_state, received, reply_state
+    `, now).toArray();
+    for (const row of expiredPayloads) {
+      if (row.event_state === "expired") expiredStages.push([row.id, "callback", "queue_expired"]);
+      else if (row.reply_state === "expired") expiredStages.push([row.id, row.received ? "reply" : "receipt", "window_expired"]);
+    }
     this.#sql("DELETE FROM personal_refs WHERE expires_at <= ?", now);
     this.#sql("DELETE FROM personal_event_authorizations WHERE expires_at <= ?", now);
     if (this.env.DOTBRIDGE_XIAOZHI_UPLOAD) this.#sql("DELETE FROM personal_result_sources WHERE expires_at <= ?", now);
@@ -6838,11 +6823,13 @@ var PersonalStore = class extends DurableObject {
   }
   #transaction(callback) {
     const now = Date.now();
+    const expiredStages = [];
     let expiredAt;
     const result2 = this.ctx.storage.transactionSync(() => {
-      expiredAt = this.#expire(now);
+      expiredAt = this.#expire(now, expiredStages);
       return callback(now, expiredAt);
     });
+    for (const stage of expiredStages) void logPersonalStage(...stage);
     if (expiredAt !== void 0) personalLeaseDiagnostic("remove", "expired", { oldExpiresAt: expiredAt });
     return result2;
   }
@@ -6980,7 +6967,7 @@ var PersonalStore = class extends DurableObject {
     return result2;
   }
   #cancelWatches() {
-    this.#sql("UPDATE personal_task_watches SET state='cancelled',wake_id=NULL,wake_claim=NULL WHERE state='active'");
+    this.#sql("UPDATE personal_task_watches SET state='cancelled',wake_id=NULL,wake_claim=NULL WHERE state IN ('active','awaiting_confirmation')");
     this.#sql("DELETE FROM personal_task_notices");
     this.#sql("DELETE FROM personal_task_sources");
   }
@@ -7041,18 +7028,39 @@ var PersonalStore = class extends DurableObject {
     });
   }
   #taskSource(scope, args, now, routed = false) {
-    return this.#row(`SELECT e.occurred_at,e.retain_until,s.can_open FROM personal_events e JOIN personal_task_sources s ON e.id=s.event_id
-      WHERE e.id=? AND e.received=1 AND e.event_state='accepted' AND (?=1 OR (e.active=1 AND e.payload_until>?))
+    return this.#row(`SELECT e.occurred_at,e.retain_until,e.payload_until,e.reply_state,e.event_state,s.can_open,
+      d.handled AS decision_handled FROM personal_events e JOIN personal_task_sources s ON e.id=s.event_id
+      LEFT JOIN personal_task_decisions d ON d.event_id=s.event_id
+      WHERE e.id=? AND e.received=1 AND e.event_state IN ('accepted','sending')
+      AND ((?=1 AND e.event_state='accepted') OR (e.active=1 AND e.payload_until>?))
       AND e.grant_id=? AND s.subscription_id=? AND s.pairing_key=? AND s.outer_digest=? AND s.expires_at>?`,
       args.eventId, Number(routed), now, scope.grantId, scope.sourceSubscription, scope.bindingKey, args.outerDigest, now);
   }
-  #watchView(row) {
-    return { watchId: row.watch_id, marker: "wxjob-" + row.watch_id, projectId: row.project_id, threadId: row.thread_id,
-      turnId: row.turn_id, state: row.state, reportEveryMinutes: row.report_minutes, createdAt: row.created_at,
-      expiresAt: row.expires_at, lastReport: row.last_report, nextReportAt: row.report_at };
+  #confirmTask(scope, args, row, now) {
+    const source = this.#taskSource(scope, args, now);
+    const pending = this.#row("SELECT * FROM personal_task_confirmations WHERE watch_id=?", row.watch_id);
+    if (source?.decision_handled == null || !pending || pending.scope_digest !== args.scopeDigest || pending.decision !== args.action ||
+        pending.confirmation_event_id !== args.eventId || source.occurred_at <= pending.submitted_at) return null;
+    if (source.event_state === "sending") return { callbackPending: true };
+    if (row.state === "cancelled" && !row.final_digest && args.action !== "cancel") return null;
+    if (row.state !== "awaiting_confirmation") return { ...watchView(row), created: false };
+    const original = this.#row(`SELECT e.retain_until FROM personal_events e JOIN personal_task_sources s ON s.event_id=e.id
+      WHERE e.id=? AND e.active=1 AND e.event_state='accepted' AND e.received=1 AND e.reply_state='submitted'
+      AND e.grant_id=? AND e.payload_until>? AND s.subscription_id=? AND s.pairing_key=? AND s.expires_at>?`,
+      row.event_id,scope.grantId,now,scope.sourceSubscription,scope.bindingKey,now);
+    if (!original) return null;
+    this.#sql("UPDATE personal_task_decisions SET handled=1 WHERE event_id=?",args.eventId);
+    if (args.action === "cancel") {
+      this.#sql("UPDATE personal_task_watches SET state='cancelled' WHERE watch_id=?",row.watch_id);
+      return { ...watchView(row), state: "cancelled", created: false };
+    }
+    const reportAt = row.report_minutes ? now + row.report_minutes * 60_000 : null;
+    this.#sql(`UPDATE personal_task_watches SET state='active',expires_at=?,next_due=?,report_at=?
+      WHERE watch_id=?`, original.retain_until, now + taskWakeDelay, reportAt, row.watch_id);
+    return { ...watchView(this.#row("SELECT * FROM personal_task_watches WHERE watch_id=?", row.watch_id)), created: true };
   }
   #stageTaskNotice(row, suffix, text, now) {
-    const requestId = "wxjob." + row.watch_id + "." + suffix;
+    const requestId = taskRequestId(row.watch_id, suffix);
     this.#sql("INSERT INTO personal_task_notices VALUES (?,?,?,?)", requestId, row.watch_id, text,
       Math.min(now + PAYLOAD_TTL_MS,row.expires_at));
     return requestId;
@@ -7078,6 +7086,84 @@ var PersonalStore = class extends DurableObject {
     return this.#row(`SELECT n.request_id AS requestId,w.grant_id AS grantId FROM personal_task_notices n
       JOIN personal_task_watches w ON n.watch_id=w.watch_id WHERE n.expires_at>? ORDER BY n.rowid LIMIT 1`,Date.now());
   }
+  claimProactive() {
+    // Keep the task lock through the claim, including the gap before a committed final reaches the outbox.
+    return this.ctx.storage.transactionSync(() => this.env.DOTBRIDGE_PROACTIVE_OUTBOX.claim(
+      this.env.DOTBRIDGE_PROACTIVE_BINDING_FINGERPRINT, (watchId, grantId) => this.#row(
+        "SELECT 1 FROM personal_task_watches WHERE watch_id=? AND grant_id=? AND final_digest IS NOT NULL",watchId,grantId)));
+  }
+  bridgeStatus(scope, args) {
+    const at = Date.now();
+    if (!this.#taskScope(scope, at)) return null;
+    const state = this.#state();
+    const sub = this.#liveTaskSubscription(scope, at);
+    // A signed text event may still arrive after the independent due lease has lapsed.
+    const source = this.#taskSource(scope, args, at) || this.env.DOTBRIDGE_XIAOZHI_UPLOAD && this.#row(`
+      SELECT e.event_state FROM personal_events e JOIN personal_result_sources s ON s.event_id=e.id
+      WHERE e.id=? AND e.grant_id=? AND e.received=1 AND e.active=1 AND e.payload_until>?
+      AND s.pairing_key=? AND s.subscription_id=? AND s.outer_digest=? AND s.expires_at>?`,
+      args.eventId, scope.grantId, at, scope.bindingKey, scope.sourceSubscription, args.outerDigest, at);
+    if (!source || source.event_state !== "accepted") {
+      return source?.event_state === "sending" ? { callbackPending: true } : null;
+    }
+    const active = sub ? this.#row(`SELECT count(*) AS n FROM personal_task_watches WHERE
+      state='active' AND expires_at>? AND subscription_id=? AND grant_id=? AND pairing_key=?`,
+      at, sub.subscription_id, scope.grantId, scope.bindingKey).n : null;
+    return this.env.DOTBRIDGE_HEALTH.snapshot({ at, inbound: state.expires_at, due: sub?.expires_at,
+      active, replies: state.mode === "auto" && Boolean(state.replies_enabled),
+      receiveFiles: Boolean(this.env.DOTBRIDGE_ATTACHMENT_CHANNEL),
+      sendFiles: Boolean(this.env.DOTBRIDGE_OWNER_ATTACHMENT_SUBMIT) });
+  }
+  workflowStatus(scope,args) {
+    const at = Date.now();
+    const source = this.#liveTaskSubscription(scope, at) && this.#taskSource(scope,args,at);
+    if (!source) return null;
+    if (source.event_state !== "accepted") return { callbackPending:true };
+    const outbox = this.env.DOTBRIDGE_PROACTIVE_OUTBOX;
+    const bindingFingerprint = this.env.DOTBRIDGE_PROACTIVE_BINDING_FINGERPRINT;
+    if (args.kind === "schedule") {
+      return { platformReported:args.platformState, phoneReceipt:"unknown",
+        notification:outbox.scheduleStatus({bindingFingerprint,grantId:scope.grantId,runKey:scheduleKey(args)}) };
+    }
+    if (args.kind === "occurrence") {
+      const notification = outbox.scheduleStatus({bindingFingerprint,grantId:scope.grantId,runKey:occurrenceKey(args)});
+      return { evidence:notification.matched ? "trigger_occurrence" : "unmatched",
+        source:notification.matched ? "authorized_caller" : "unknown",
+        platformReported:"unknown", phoneReceipt:"unknown", notification };
+    }
+    const row = this.#row(`SELECT f.*, e.occurred_at,e.received,e.reply_state,e.event_state,
+        w.state,w.watch_id,w.created_at,w.finished_at FROM personal_workflow f
+        JOIN personal_events e ON f.event_id=e.id LEFT JOIN personal_task_watches w ON w.event_id=e.id
+        WHERE f.subscription_id=? AND f.pairing_key=? AND e.grant_id=? AND e.retain_until>?
+        AND e.seq<(SELECT seq FROM personal_events WHERE id=?) AND (? IS NULL OR e.id=?)
+        ORDER BY e.seq DESC LIMIT 1`,scope.sourceSubscription,scope.bindingKey,scope.grantId,at,args.eventId,
+        args.sourceEventId??null,args.sourceEventId??null);
+    return messageTimeline(row,row?.watch_id ? outbox.status({bindingFingerprint,requestId:taskRequestId(row.watch_id,"final")}) : null);
+  }
+  queryTasks(scope, args) {
+    const now = Date.now();
+    const sub = this.#liveTaskSubscription(scope, now);
+    const source = sub && this.#taskSource(scope, args, now);
+    if (!source) return null;
+    if (source.event_state === "sending") return { callbackPending: true };
+    const query = `SELECT w.watch_id AS watchId,w.project_id AS projectId,w.thread_id AS threadId,
+      w.turn_id AS turnId,w.state,w.created_at AS createdAt,w.report_minutes AS reportEveryMinutes,
+      w.finished_at AS finishedAt FROM personal_task_watches w JOIN personal_events e ON e.id=w.event_id
+      WHERE w.subscription_id=? AND w.grant_id=? AND w.pairing_key=? AND e.occurred_at<?
+      AND w.expires_at>? AND (? IS NULL OR w.project_id=?)`;
+    const values = [sub.subscription_id, scope.grantId, scope.bindingKey, source.occurred_at,
+      now, args.projectId ?? null, args.projectId ?? null];
+    const active = this.#sql(query + " AND w.state='active' ORDER BY w.created_at DESC,w.watch_id", ...values).toArray();
+    const recent = this.#sql(query + ` AND w.final_digest IS NOT NULL
+      ORDER BY w.finished_at DESC,w.created_at DESC,w.watch_id LIMIT 5`, ...values).toArray();
+    for (const row of recent) {
+      row.delivery = this.env.DOTBRIDGE_PROACTIVE_OUTBOX.status({
+        requestId: taskRequestId(row.watchId, "final"),
+        bindingFingerprint: this.env.DOTBRIDGE_PROACTIVE_BINDING_FINGERPRINT,
+      })?.status ?? "unknown";
+    }
+    return { active, recent };
+  }
   async trackTask(scope, args, textDigest, verifiedHandoff) {
     const answer = this.#transaction(now => {
       const sub = this.#liveTaskSubscription(scope, now);
@@ -7085,19 +7171,38 @@ var PersonalStore = class extends DurableObject {
       if (args.action === "list") {
         const source = this.#taskSource(scope,args,now);
         if (!source) return null;
+        if (source.event_state === "sending") return { callbackPending: true };
+        if (source.decision_handled !== null) {
+          if (source.decision_handled) return { decisionHandled: true };
+          const pending = this.#row(`SELECT w.*, c.scope_digest, c.decision, q.number FROM personal_task_watches w
+            JOIN personal_task_confirmations c ON c.watch_id=w.watch_id
+            JOIN personal_task_question_numbers q ON q.watch_id=w.watch_id
+            WHERE c.confirmation_event_id=? AND w.subscription_id=? AND w.grant_id=? AND w.pairing_key=?
+            AND w.state='awaiting_confirmation' AND w.expires_at>?`,
+            args.eventId,sub.subscription_id,scope.grantId,scope.bindingKey,now);
+          if (pending) return { confirmation: { ...watchView(pending), eventId: pending.event_id,
+            questionNumber: pending.number, scopeDigest: pending.scope_digest, decision: pending.decision } };
+          if (source.reply_state === "none") {
+            this.#sql("UPDATE personal_events SET reply_state='queued',reply_text=? WHERE id=?",
+              "这条回复未触发操作，请核对最新编号或重新发送完整指令。",args.eventId);
+          }
+          return { unmatchedDecision: true, replyState: source.reply_state === "none" ? "queued" : source.reply_state };
+        }
         const rows = this.#sql(`SELECT w.* FROM personal_task_watches w JOIN personal_events e ON e.id=w.event_id
           WHERE w.subscription_id=? AND w.grant_id=? AND w.pairing_key=? AND w.state='active' AND e.occurred_at<?
           ORDER BY w.created_at DESC`, sub.subscription_id,scope.grantId,scope.bindingKey,source.occurred_at).toArray();
-        return { watches: rows.map(w => this.#watchView(w)) };
+        return { watches: rows.map(w => watchView(w)) };
       }
-      if (args.action === "open") {
+      if (args.action === "open" || args.action === "ask") {
+        const asking = args.action === "ask";
         const handoff = this.#inboundHandoffTarget(args.eventId, scope.sourceSubscription);
         if (handoff && (JSON.stringify(handoff) !== JSON.stringify(verifiedHandoff) ||
             args.projectId !== handoff.target.projectId || args.threadId !== handoff.target.threadId ||
             !this.#authorizedInboundHandoff(args.eventId, scope.grantId, scope.sourceSubscription, now) ||
             !this.#routedMatch(args.eventId, handoff, this.#inboundHandoffJobs(args.eventId), now))) return null;
         const source = this.#taskSource(scope, args, now, Boolean(handoff));
-        if (!source || this.#row("SELECT 1 FROM personal_task_schedules WHERE event_id=?",args.eventId)) return null;
+        if (!source || source.decision_handled !== null || this.#row("SELECT 1 FROM personal_task_schedules WHERE event_id=?",args.eventId)) return null;
+        if (asking && (handoff || !source.can_open)) return null;
         if (!handoff && !source.can_open) {
           const policy = this.env.DOTBRIDGE_INBOUND_HANDOFF_TICKET;
           if (!policy || args.projectId !== policy.projectId || args.threadId !== policy.threadId) return null;
@@ -7112,30 +7217,55 @@ var PersonalStore = class extends DurableObject {
           if (!quoteMatch && this.#precedingAttachmentHandoff(args.eventId, scope.grantId, scope.sourceSubscription,
               now, void 0, true)?.outcome !== "matched") return null;
         }
+        if (source.event_state === "sending") return { callbackPending: true };
         const previous = this.#row("SELECT * FROM personal_task_watches WHERE event_id=?", args.eventId);
         if (previous) {
           if (previous.grant_id !== scope.grantId || previous.pairing_key !== scope.bindingKey ||
               previous.subscription_id !== sub.subscription_id || previous.project_id !== args.projectId ||
               previous.thread_id !== args.threadId) return null;
-          return { ...this.#watchView(previous), created: false };
+          if (asking) {
+            const question = this.#row(`SELECT q.number FROM personal_task_question_numbers q
+              JOIN personal_task_confirmations c ON c.watch_id=q.watch_id WHERE q.watch_id=? AND c.scope_digest=?`,
+              previous.watch_id,args.scopeDigest);
+            if (!question || previous.report_minutes !== args.reportEveryMinutes) return null;
+            return { ...watchView(previous), created: false, questionNumber: question.number, replyState: source.reply_state };
+          }
+          return { ...watchView(previous), created: false };
         }
-        if (this.#row("SELECT COUNT(*) AS n FROM personal_task_watches WHERE state='active'").n >= 16) return null;
+        if (this.#row("SELECT COUNT(*) AS n FROM personal_task_watches WHERE state IN ('active','awaiting_confirmation')").n >= 16) return null;
+        if (asking && (source.reply_state !== "none" || this.#row(`SELECT 1 FROM personal_task_watches
+          WHERE state='awaiting_confirmation' AND subscription_id=? AND grant_id=? AND pairing_key=?`,
+          sub.subscription_id,scope.grantId,scope.bindingKey))) return null;
         const watchId = crypto.randomUUID();
         this.#sql(`INSERT INTO personal_task_watches
           (watch_id,event_id,subscription_id,grant_id,pairing_key,project_id,thread_id,report_minutes,
-           created_at,expires_at,state,next_due,report_at) VALUES (?,?,?,?,?,?,?,?,?,?,'active',?,?)`,
+           created_at,expires_at,state,next_due,report_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
           watchId,args.eventId,sub.subscription_id,scope.grantId,scope.bindingKey,args.projectId,args.threadId,
-          args.reportEveryMinutes,now,source.retain_until,now + taskWakeDelay,
-          args.reportEveryMinutes ? now + args.reportEveryMinutes * 60_000 : null);
-        return { ...this.#watchView(this.#row("SELECT * FROM personal_task_watches WHERE watch_id=?", watchId)), created: true };
+          args.reportEveryMinutes,now,asking ? source.payload_until : source.retain_until,
+          asking ? "awaiting_confirmation" : "active",now + taskWakeDelay,
+          !asking && args.reportEveryMinutes ? now + args.reportEveryMinutes * 60_000 : null);
+        if (asking) {
+          this.#sql("INSERT INTO personal_task_confirmations (watch_id,scope_digest) VALUES (?,?)",watchId,args.scopeDigest);
+          const { number } = this.#row("INSERT INTO personal_task_question_numbers (watch_id) VALUES (?) RETURNING number",watchId);
+          const question = formatQuestion(args.text, source.payload_until, number);
+          if (replySize(question) > OWNER_REPLY_MAX_BYTES) {
+            this.#sql("DELETE FROM personal_task_watches WHERE watch_id=?",watchId);
+            return null;
+          }
+          this.#sql("UPDATE personal_events SET reply_state='queued',reply_text=? WHERE id=?",question,args.eventId);
+          return { ...watchView(this.#row("SELECT * FROM personal_task_watches WHERE watch_id=?", watchId)),
+            created: false, questionNumber: number, replyState: "queued" };
+        }
+        return { ...watchView(this.#row("SELECT * FROM personal_task_watches WHERE watch_id=?", watchId)), created: true };
       }
       const row = this.#row(`SELECT * FROM personal_task_watches WHERE watch_id=? AND subscription_id=?
         AND pairing_key=? AND grant_id=? AND expires_at>?`, args.watchId, sub.subscription_id, scope.bindingKey, scope.grantId, now);
       if (!row) return null;
+      if (args.action === "confirm" || args.action === "cancel") return this.#confirmTask(scope,args,row,now);
       if (args.action === "status") {
-        const view = this.#watchView(row);
+        const view = watchView(row);
         if (row.final_digest) {
-          view.requestId = "wxjob." + row.watch_id + ".final";
+          view.requestId = taskRequestId(row.watch_id, "final");
           view.delivery = this.env.DOTBRIDGE_PROACTIVE_OUTBOX.status({ requestId: view.requestId,
             bindingFingerprint: this.env.DOTBRIDGE_PROACTIVE_BINDING_FINGERPRINT })?.status ?? "unknown";
         }
@@ -7143,54 +7273,68 @@ var PersonalStore = class extends DurableObject {
       }
       if (row.state !== "active") {
         return args.action === "finish" && row.turn_id === args.turnId && row.state === args.status &&
-          row.final_digest === textDigest ? { ...this.#watchView(row), duplicate: true, requestId: "wxjob." + row.watch_id + ".final" } : null;
+          row.final_digest === textDigest ? { ...watchView(row), duplicate: true, requestId: taskRequestId(row.watch_id, "final") } : null;
       }
       if (args.action === "claim") {
         if (row.wake_id !== args.wakeId || !row.wake_claim || row.next_due <= now) return null;
         this.#sql("UPDATE personal_task_watches SET wake_claim=NULL,misses=0,next_due=? WHERE watch_id=?",
           now + taskWakeDelay, row.watch_id);
-        return this.#watchView(row);
+        return watchView(row);
       }
       if (args.action === "bind") {
         if (row.turn_id && row.turn_id !== args.turnId) return null;
         if (!row.turn_id) {
           if (this.#row("SELECT 1 FROM personal_task_watches WHERE thread_id=? AND turn_id=?", row.thread_id,args.turnId)) return null;
+          this.#sql("UPDATE personal_workflow SET bound_at=? WHERE event_id=?",now,row.event_id);
           this.#sql("UPDATE personal_task_watches SET turn_id=?,wake_id=NULL,wake_claim=NULL,next_due=? WHERE watch_id=?",
             args.turnId, now + taskWakeDelay, row.watch_id);
         }
-        return { ...this.#watchView(row), turnId: args.turnId };
+        return { ...watchView(row), turnId: args.turnId };
       }
       if (args.action === "schedule") {
         const source = this.#taskSource(scope,args,now);
-        if (!source || this.#row("SELECT 1 FROM personal_task_watches WHERE event_id=?",args.eventId)) return null;
+        if (!source?.can_open || this.#row("SELECT 1 FROM personal_task_watches WHERE event_id=?",args.eventId)) return null;
         const prior = this.#row("SELECT * FROM personal_task_schedules WHERE event_id=?",args.eventId);
-        if (prior) return prior.watch_id === row.watch_id && prior.minutes === args.reportEveryMinutes ? this.#watchView(row) : null;
+        if (prior) return prior.watch_id === row.watch_id && prior.minutes === args.reportEveryMinutes ? watchView(row) : null;
         if (this.#event(row.event_id).occurred_at >= source.occurred_at ||
             this.#row("SELECT 1 FROM personal_task_schedules WHERE watch_id=? AND event_time>=?", row.watch_id, source.occurred_at)) return null;
+        if (source.event_state === "sending") return { callbackPending: true };
         this.#sql("INSERT INTO personal_task_schedules VALUES (?,?,?,?)",args.eventId,row.watch_id,source.occurred_at,args.reportEveryMinutes);
         const reportAt = args.reportEveryMinutes ? now + args.reportEveryMinutes * 60_000 : null;
         this.#sql("UPDATE personal_task_watches SET report_minutes=?,report_at=? WHERE watch_id=?",
           args.reportEveryMinutes, reportAt, row.watch_id);
-        return { ...this.#watchView(row), reportEveryMinutes: args.reportEveryMinutes, nextReportAt: reportAt };
+        return { ...watchView(row), reportEveryMinutes: args.reportEveryMinutes, nextReportAt: reportAt };
       }
       if (row.turn_id !== args.turnId) return null;
       if (args.action === "progress") {
         if (!row.turn_id) return null;
+        if (args.phase === "awaiting_approval") {
+          const suffix = "approval." + args.approvalRef;
+          const requestId = taskRequestId(row.watch_id, suffix);
+          const previous = this.#row("SELECT 1 FROM personal_task_notices WHERE request_id=?", requestId) ||
+            this.env.DOTBRIDGE_PROACTIVE_OUTBOX.status({ requestId,
+              bindingFingerprint: this.env.DOTBRIDGE_PROACTIVE_BINDING_FINGERPRINT });
+          if (previous) return { ...watchView(row), requestId, duplicate: true };
+          this.#stageTaskNotice(row, suffix, args.text, now);
+          return { ...watchView(row), requestId };
+        }
         const started = args.phase === "started";
         if (started ? row.last_report >= 0 : !row.report_at || row.report_at > now) return null;
+        this.#sql(started ? "UPDATE personal_workflow SET started_at=? WHERE event_id=?" :
+          "UPDATE personal_workflow SET progress_at=? WHERE event_id=?", now,row.event_id);
         const slot = started ? 0 : Math.max(1,row.last_report + 1);
         const nextReport = started ? row.report_at : now + row.report_minutes * 60_000;
         const requestId = this.#stageTaskNotice(row, "progress." + slot, args.text, now);
         this.#sql("UPDATE personal_task_watches SET last_report=?,report_at=?,next_due=?,wake_id=NULL,wake_claim=NULL,misses=0 WHERE watch_id=?",
           slot, nextReport, now + taskWakeDelay, row.watch_id);
-        return { ...this.#watchView(row), lastReport: slot, nextReportAt:nextReport, requestId };
+        return { ...watchView(row), lastReport: slot, nextReportAt:nextReport, requestId };
       }
       if (args.action !== "finish" || !row.turn_id && !["blocked", "cancelled", "failed"].includes(args.status)) return null;
       this.#sql("DELETE FROM personal_task_notices WHERE watch_id=?",row.watch_id);
       const requestId = this.#stageTaskNotice(row, "final", args.text, now);
-      this.#sql("UPDATE personal_task_watches SET state=?,final_digest=?,wake_id=NULL,wake_claim=NULL WHERE watch_id=?",
-        args.status, textDigest, row.watch_id);
-      return { ...this.#watchView(row), state: args.status, requestId };
+      this.#sql("UPDATE personal_task_watches SET state=?,final_digest=?,finished_at=?,wake_id=NULL,wake_claim=NULL WHERE watch_id=?",
+        args.status, textDigest, now, row.watch_id);
+      return { ...watchView(row), state: args.status, requestId };
     });
     if (answer?.created || answer?.requestId) await this.#schedule();
     return answer;
@@ -7248,11 +7392,11 @@ var PersonalStore = class extends DurableObject {
   #probeEvent(probe) {
     return this.#row("SELECT event_id FROM personal_owner_probes WHERE marker_sha = ?", probe.markerHash)?.event_id;
   }
-  async enqueue({ messageKey, sourceId, text, quote, occurredAt, expectedRevision, oneShotDeadline, attachmentId, attachmentKind, attachmentSubscription, attachmentHandoff, attachmentIntake, eventAuthorizationBinding, peerBuildSource, ownerFileIntent, resultBinding, taskBinding, quoteUnavailable, verifiedLargeOriginal = false }) {
+  async enqueue({ messageKey, sourceId, text, quote, occurredAt, expectedRevision, oneShotDeadline, attachmentId, attachmentKind, attachmentSubscription, attachmentHandoff, attachmentIntake, eventAuthorizationBinding, peerBuildSource, ownerFileIntent, resultBinding, taskBinding, quoteUnavailable, chatDecision, verifiedLargeOriginal = false, ownContext = false, voiceScope }) {
     const attachment = attachmentId !== void 0;
     const validContent = attachment
       ? isUuid(attachmentId) && Boolean(attachmentSubscription) && sourceId === void 0 && text === void 0 && quote === void 0 && oneShotDeadline === void 0
-      : publicId(sourceId) && typeof text === "string" && Boolean(text.trim()) && (quote === null || typeof quote === "string") && encoder6.encode(JSON.stringify({ text, quote })).byteLength <= PERSONAL_CONTENT_MAX_BYTES;
+      : publicId(sourceId) && typeof text === "string" && Boolean(text.trim()) && (quote === null || typeof quote === "string") && encoder6.encode(JSON.stringify({ text, quote })).byteLength <= (ownContext ? 4096 : PERSONAL_CONTENT_MAX_BYTES);
     if (typeof messageKey !== "string" || !hex256.test(messageKey) || !validContent || !Number.isSafeInteger(occurredAt) || expectedRevision !== void 0 && (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) || oneShotDeadline !== void 0 && !Number.isSafeInteger(oneShotDeadline)) {
       return failure("invalid_input");
     }
@@ -7290,6 +7434,7 @@ var PersonalStore = class extends DurableObject {
       const { total, active } = this.#row("SELECT COUNT(*) AS total, SUM(active) AS active FROM personal_events");
       if (total >= MAX_RECORDS || active >= MAX_ACTIVE) return failure("queue_full");
       const id = peerBuildSource?.notice?.eventId ?? resultId ?? crypto.randomUUID();
+      if (voiceScope && !this.#taskScope(voiceScope,now)) return failure("voice_unavailable");
       if (peerBuildSource?.notice && this.#event(id)) return failure("duplicate");
       this.#sql(
         `
@@ -7307,6 +7452,20 @@ var PersonalStore = class extends DurableObject {
         now + DEDUPE_TTL_MS,
         state.replies_enabled && probe === void 0 && !attachment ? "none" : "canceled"
       );
+      if (voiceScope) {
+        const sub = this.#liveTaskSubscription(voiceScope,now);
+        const count = sub ? this.#row(`SELECT COUNT(*) AS n FROM personal_task_watches WHERE
+          state='active' AND expires_at>? AND subscription_id=? AND grant_id=? AND pairing_key=?`,
+          now,sub.subscription_id,voiceScope.grantId,voiceScope.bindingKey).n : null;
+        const summary = count === null ? "在办任务数未知。" : "当前在办 " + count + " 项。";
+        const answer = text === "任务进度" ? summary : text === "点桥状态" ?
+          "来信订阅有效，任务检查订阅" + (sub ? "有效。" : "未核实。") + summary :
+          "语音可查点桥状态和任务进度。其他请求请用文字发送。";
+        // A voice query never becomes a delegated event or a source of write authority.
+        this.#sql(`UPDATE personal_events SET text=NULL,event_state='accepted',received=1,
+          reply_state='queued',reply_text=? WHERE id=?`,answer,id);
+        return {ok:true,id};
+      }
       if (attachment) {
         this.#sql("INSERT INTO personal_attachment_events (event_id, attachment_id, attachment_kind, subscription_id) VALUES (?, ?, ?, ?)",
           id, attachmentId, attachmentKind ?? null, state.subscription_id);
@@ -7349,8 +7508,23 @@ var PersonalStore = class extends DurableObject {
         const sub = this.#taskSubscription();
         if (sub && sub.source_subscription === state.subscription_id && sub.grant_id === state.grant_id &&
             sub.pairing_key === taskBinding && sub.owner_key_version === state.owner_key_version) {
+          this.#sql("INSERT INTO personal_workflow(event_id,subscription_id,pairing_key,accepted_at) VALUES (?,?,?,?)",
+            id,state.subscription_id,taskBinding,now);
           this.#sql("INSERT INTO personal_task_sources VALUES (?,?,?,?,?,?)", id, taskBinding,
-            state.subscription_id, outerDigest, now + PAYLOAD_TTL_MS, Number(!quoteUnavailable && !attachmentHandoff?.precedingFiles && !attachmentHandoff?.pendingRoute));
+            state.subscription_id, outerDigest, now + PAYLOAD_TTL_MS, Number(!chatDecision &&
+              !quoteUnavailable && !attachmentHandoff?.precedingFiles && !attachmentHandoff?.pendingRoute));
+          // The signed text is erased at callback claim. Keep only the decision marker until source expiry.
+          if (chatDecision) this.#sql("INSERT INTO personal_task_decisions (event_id) VALUES (?)",id);
+          if (chatDecision?.action && occurredAt <= now) {
+            this.#sql(`UPDATE personal_task_confirmations SET confirmation_event_id=?,decision=?
+              WHERE (confirmation_event_id IS NULL OR (?='cancel' AND decision='confirm' AND
+                (SELECT occurred_at FROM personal_events WHERE id=confirmation_event_id)<?))
+              AND submitted_at<? AND watch_id IN
+              (SELECT w.watch_id FROM personal_task_watches w JOIN personal_task_question_numbers q ON q.watch_id=w.watch_id
+               WHERE w.state='awaiting_confirmation' AND w.subscription_id=? AND w.grant_id=? AND w.pairing_key=?
+               AND w.expires_at>? AND q.number=?)`, id,chatDecision.action,chatDecision.action,occurredAt,occurredAt,
+              sub.subscription_id,state.grant_id,taskBinding,now,chatDecision.number);
+          }
         }
       }
       if (resultBinding && this.env.DOTBRIDGE_XIAOZHI_UPLOAD && !attachment && !oneShotDeadline &&
@@ -7411,6 +7585,7 @@ var PersonalStore = class extends DurableObject {
     return this.#transaction((now) => {
       const event2 = this.#event(eventId);
       if (!this.#matchesClaim(event2, claimId, "event")) return failure("claim_not_active");
+      this.#sql("UPDATE personal_workflow SET callback_at=? WHERE event_id=?", now, eventId);
       const retainReply = outcome === "accepted" || Boolean(event2.received);
       this.#sql(`
         UPDATE personal_events SET event_state = ?, event_claim = NULL, event_lease = NULL, active = ?,
@@ -8123,7 +8298,7 @@ var PersonalStore = class extends DurableObject {
         prior.version_id === artifact.versionId ? artifact : null;
     });
   }
-  recordReceipt(eventId, grantId) {
+  recordReceipt(eventId, grantId, acknowledgeTask = false) {
     return this.#transaction((now) => {
       const event2 = this.#event(eventId);
       const state = this.#state();
@@ -8135,12 +8310,25 @@ var PersonalStore = class extends DurableObject {
         else if (state.mode === "off") receiptDiagnostic = "mode_off";
         return { ...failure("event_not_found"), receiptDiagnostic };
       }
-      if (event2.received) return { ok: true, eventId, duplicate: true };
+      if (event2.received) {
+        return { ok: true, eventId, duplicate: true, replyState: event2.reply_state.startsWith("isolation_") ? "unknown" : event2.reply_state };
+      }
       if (!["sending", "accepted"].includes(event2.event_state)) {
         return { ...failure("event_not_delivered"), receiptDiagnostic: "event_not_delivered" };
       }
-      this.#sql("UPDATE personal_events SET received = 1 WHERE id = ?", eventId);
-      return { ok: true, eventId, duplicate: false, receiptDiagnostic: "receipt_recorded" };
+      if (acknowledgeTask) {
+        if (state.mode !== "auto" || !state.replies_enabled || !event2.source_id || event2.reply_state !== "none" ||
+            this.#row("SELECT 1 FROM personal_task_decisions WHERE event_id=?",eventId)) {
+          return { ...failure("reply_not_available"), receiptDiagnostic: "reply_not_available" };
+        }
+        this.#sql(`UPDATE personal_events SET received = 1, reply_state = 'queued', reply_text = ? WHERE id = ?`,
+          "收到，正在核实你的请求。", eventId);
+      } else {
+        this.#sql("UPDATE personal_events SET received = 1 WHERE id = ?", eventId);
+      }
+      this.#sql("UPDATE personal_workflow SET receipt_at=? WHERE event_id=?",now,eventId);
+      return { ok: true, eventId, duplicate: false, receiptDiagnostic: "receipt_recorded",
+        replyState: acknowledgeTask ? "queued" : event2.reply_state };
     });
   }
   queueReply(eventId, grantId, text, ownerPeer = false) {
@@ -8163,7 +8351,9 @@ var PersonalStore = class extends DurableObject {
       const state = this.#state();
       if (state.mode === "off" || !state.replies_enabled || !state.subscription_id || this.#row(`SELECT 1 FROM personal_events WHERE active = 1 AND
           reply_state IN ('sending', 'submitting', 'isolation_pending', 'isolation_confirmed')`)) return null;
-      const event2 = this.#row("SELECT * FROM personal_events WHERE active = 1 AND reply_state = 'queued' AND grant_id = ? ORDER BY seq LIMIT 1", state.grant_id);
+      // The signed callback can still fail after the recipient has recorded its receipt.
+      const event2 = this.#row(`SELECT * FROM personal_events WHERE active = 1 AND event_state = 'accepted'
+        AND reply_state = 'queued' AND grant_id = ? ORDER BY seq LIMIT 1`, state.grant_id);
       if (!event2) return null;
       const claimId = crypto.randomUUID();
       this.#sql(`
@@ -8186,13 +8376,29 @@ var PersonalStore = class extends DurableObject {
     return this.#transaction(() => {
       if (!this.#replyCanBegin(eventId, claimId)) return false;
       this.#sql("UPDATE personal_events SET reply_state = 'submitting' WHERE id = ?", eventId);
-      return true;
+      return { taskQuestion: Boolean(this.#row("SELECT 1 FROM personal_task_watches WHERE event_id=? AND state='awaiting_confirmation'",eventId)) };
     });
   }
-  #isolationClaimMatches({ eventId, claimId, expectedSubscriptionRevision, expectedControlsRevision }, replyState) {
+  #isolationClaimMatches({ eventId, claimId, expectedSubscriptionRevision, expectedControlsRevision, bindingKey }, replyState) {
     const state = this.#state();
     const event2 = this.#event(eventId);
+    const question = this.#row(`SELECT w.state,w.pairing_key FROM personal_task_watches w
+      JOIN personal_task_confirmations c ON c.watch_id=w.watch_id WHERE w.event_id=?`,eventId);
+    if (question && (question.state !== "awaiting_confirmation" || question.pairing_key !== bindingKey)) return false;
     return Boolean(state.mode === "auto" && state.replies_enabled && state.subscription_id && state.revision === expectedSubscriptionRevision && state.accept_after === expectedControlsRevision && event2?.active && event2.grant_id === state.grant_id && event2.received && event2.event_state === "accepted" && isUuid(claimId) && event2.reply_claim === claimId && event2.reply_state === replyState);
+  }
+  #markUnknownQuestion(eventId) {
+    this.#sql("UPDATE personal_task_watches SET state='question_unknown' WHERE event_id=? AND state='awaiting_confirmation'",eventId);
+  }
+  recordEmptyReply(proof) {
+    return this.#transaction(() => {
+      if (!this.#isolationClaimMatches(proof, "submitting")) return failure("isolation_unavailable");
+      // A decoded empty acknowledgement consumes only this permit, even during another callback.
+      this.#sql(`UPDATE personal_events SET reply_state='unknown', reply_text=NULL, reply_claim=NULL, reply_lease=NULL
+        WHERE id=?`, proof.eventId);
+      this.#markUnknownQuestion(proof.eventId);
+      return { ok: true, isolation: "empty_recorded" };
+    });
   }
   stageUnknownReply(proof) {
     return this.#transaction(() => {
@@ -8212,6 +8418,7 @@ var PersonalStore = class extends DurableObject {
     const result2 = this.#transaction((now) => {
       if (!this.#isolationClaimMatches(proof, "isolation_confirmed")) return failure("isolation_unavailable");
       this.#sql("UPDATE personal_events SET reply_state = 'unknown', reply_claim = NULL, reply_lease = NULL WHERE id = ?", proof.eventId);
+      this.#markUnknownQuestion(proof.eventId);
       return { ok: true, isolation: this.#recordIsolatedReply(now) ? "circuit_open" : "released" };
     });
     if (result2.isolation === "circuit_open") {
@@ -8228,26 +8435,52 @@ var PersonalStore = class extends DurableObject {
     }
     return result2;
   }
-  async finishReply({ eventId, claimId, outcome, replyId }) {
+  async finishReply({ eventId, claimId, outcome, replyId, replyParts }) {
     if (!["submitted", "unknown", "failed"].includes(outcome) || replyId !== void 0 && !publicId(replyId)) return failure("invalid_input");
     const result2 = this.#transaction((now) => {
       const event2 = this.#event(eventId);
       if (!this.#matchesClaim(event2, claimId, "reply")) return failure("claim_not_active");
       if (outcome === "submitted" && event2.reply_state !== "submitting") return failure("claim_not_active");
-      if (outcome === "submitted" && replyId && event2.reply_text !== null) {
+      const parts = [];
+      if (replyParts !== undefined) {
+        if (outcome !== "submitted" || replyId !== undefined || !Array.isArray(replyParts) ||
+            replyParts.length < 2 || replyParts.length > 8 || !event2.reply_text) return failure("invalid_input");
+        let position = 0;
+        for (const part of replyParts) {
+          if (!matchesKeys(part,["replyId","length"]) || typeof part.replyId !== "string" ||
+              !providerId(part.replyId) || !Number.isSafeInteger(part.length) || part.length < 1 ||
+              parts.some(p=>p.replyId===part.replyId)) return failure("invalid_input");
+          const text = event2.reply_text.slice(position,position + part.length);
+          if (!text.isWellFormed()) return failure("invalid_input");
+          position += part.length;
+          parts.push({replyId:part.replyId,text});
+        }
+        if (position !== event2.reply_text.length) return failure("invalid_input");
+      } else if (outcome === "submitted" && replyId && event2.reply_text !== null) {
+        parts.push({replyId,text:event2.reply_text});
+      }
+      this.#sql("UPDATE personal_workflow SET reply_at=? WHERE event_id=?", now, eventId);
+      for (const part of parts) {
         this.#sql(`
           INSERT INTO personal_refs (ref_id, text, expires_at) VALUES (?, ?, ?)
           ON CONFLICT(ref_id) DO UPDATE SET text = NULL, expires_at = MAX(expires_at, excluded.expires_at)
-        `, replyId, event2.reply_text, now + PAYLOAD_TTL_MS);
+        `, part.replyId, part.text, now + PAYLOAD_TTL_MS);
       }
       this.#sql(`
         UPDATE personal_events SET reply_state = ?, reply_text = NULL, reply_claim = NULL, reply_lease = NULL WHERE id = ?
       `, outcome, eventId);
-      if (outcome === "submitted") this.#resetReplyCircuit();
-      else this.#pause(now);
+      if (outcome === "submitted") {
+        this.#sql(`UPDATE personal_task_confirmations SET submitted_at=? WHERE watch_id IN
+          (SELECT watch_id FROM personal_task_watches WHERE event_id=? AND state='awaiting_confirmation')`, now,eventId);
+        this.#resetReplyCircuit();
+      }
+      else {
+        if (outcome === "unknown") this.#markUnknownQuestion(eventId);
+        this.#pause(now);
+      }
       return { ok: true };
     });
-    if (result2.ok && outcome === "submitted" && replyId) await this.#schedule();
+    if (result2.ok && outcome === "submitted" && (replyId || replyParts)) await this.#schedule();
     return result2;
   }
   getReference(sourceId) {
@@ -8289,7 +8522,7 @@ __name(boundedText, "boundedText");
 function callbackRequest(job) {
   if (!matchesKeys(job, ["url", "headers", "body", "kind", "expiresAt", "context"])) return null;
   const { url, headers, body, kind, context } = job;
-  if (kind !== "verification" && kind !== "event" || !boundedText(url, 2048) || !boundedText(body, BODY_LIMIT) || !isRecord(headers)) return null;
+  if (kind !== "verification" && kind !== "event" || !boundedText(url, 2048) || !boundedText(body, kind === "event" ? 4608 : BODY_LIMIT) || !isRecord(headers)) return null;
   const headerEntries = Object.entries(headers);
   if (headerEntries.length !== signedHeaderNames.size || new Set(headerEntries.map(([name]) => name.toLowerCase())).size !== signedHeaderNames.size || !headerEntries.every(([name, value]) => signedHeaderNames.has(name.toLowerCase()) && boundedText(value, 512) && !/[\r\n]/.test(value))) return null;
   const contextKeys = ["ownerKeyVersion", "grantId", "subscriptionId", "revision"];
@@ -8522,6 +8755,16 @@ var tools = [
   securitySchemes: toolSecurity,
   _meta: { securitySchemes: toolSecurity }
 }));
+function personalReplyTools(env, binding) {
+  if (!isOwnerPeer(binding) || !canReply(env) || env.DOTBRIDGE_OWNER_PROBE) return tools;
+  const [record, send] = tools;
+  return [{
+    ...record,
+    description: "Record this new signed owner event first. For a long task, set acknowledgeTask=true on the first call to also queue a single fixed receipt in the same chat. Check replyState and do not queue another reply. For ordinary questions, record only and use queue_personal_reply for the answer.",
+    inputSchema: { ...record.inputSchema, properties: { ...record.inputSchema.properties,
+      acknowledgeTask: { type: "boolean", const: true } } }
+  }, send];
+}
 var proactiveQueue = "queue_personal_proactive";
 var proactiveStatus = "get_personal_proactive_status";
 var proactiveRequestId = /^[A-Za-z0-9_.:-]{1,128}$(?![\s\S])/u;
@@ -8531,23 +8774,24 @@ var proactiveSecurity = [{ type: "oauth2", scopes: [PERSONAL_PROACTIVE_SCOPE] }]
 var proactiveTools = [
   {
     name: proactiveQueue,
-    description: "Queue one explicitly requested or saved scheduled-task text for the owner's bound ClawBot direct chat. Preserve the same requestId for the same execution. Queued is not delivered. Do not resubmit an unconfirmed send.",
+    description: "Queue one authorized owner notification. Keep its original stable requestId. Prefer scheduleId plus the exact native runId. Only when a trusted current automationTriggered has no runId, use its verified scheduleId and exact scheduledFor instead. No backfill, quoted triggers, or inferred IDs. Without verified trigger evidence use the original authorized requestId and text only. Never retry an uncertain send.",
     properties: { requestId: { type: "string", pattern: proactiveRequestId.source }, text: { type: "string", minLength: 1, maxLength: 4096 } },
     readOnly: false
   },
   {
     name: proactiveStatus,
-    description: "Look up the status of one proactive send by its existing request ID.",
+    description: "Look up one proactive send by its existing request ID. Submitted means provider acceptance only. Pending confirmation is an occupied attempt. Never resend it.",
     properties: { requestId: { type: "string", pattern: proactiveRequestId.source } },
     readOnly: true
   }
 ].map(({ name, description, properties, readOnly }) => ({
   name,
   description,
-  inputSchema: { type: "object", properties, required: Object.keys(properties), additionalProperties: false },
+  inputSchema: { type: "object", properties: readOnly ? properties : {...properties,...scheduleProperties}, required: Object.keys(properties), additionalProperties: false },
   outputSchema: {
     type: "object",
-    properties: { requestId: { type: "string", pattern: proactiveRequestId.source }, status: { type: "string", enum: [...proactiveStatuses] } },
+    properties: { requestId: { type: "string", pattern: proactiveRequestId.source }, status: { type: "string", enum: [...proactiveStatuses] },
+      ...readOnly ? { reason: { type: "string" }, recordedAt: { type: "integer" } } : {} },
     required: ["requestId", "status"],
     additionalProperties: false
   },
@@ -8652,12 +8896,14 @@ async function changeSubscription(env, store, id, method, params, grantId, expir
   return saved.ok ? result(id, { id: subId, refreshBefore: new Date(record.expiresAt).toISOString(), cursor: null, truncated: false }) : error(id, -32e3, "Subscription not saved", saved.code);
 }
 __name(changeSubscription, "changeSubscription");
-async function logPersonalReceipt(eventId, outcome) {
+async function logPersonalStage(eventId, stage, outcome, reason, watchId) {
   try {
-    const trace = (await sha256Hex2("dotbridge:personal-receipt:v1\n" + eventId)).slice(0, 16);
-    console.info(JSON.stringify({ component: "dotbridge.personal_receipt", trace,
-      outcome: outcome.ok ? "recorded" : "rejected", reason: outcome.receiptDiagnostic }));
-  } catch { /* Receipt diagnostics must not interfere with the MCP response. */ }
+    const at = Date.now();
+    const trace = eventId && (await sha256Hex2("dotbridge:personal-receipt:v1\n" + eventId)).slice(0, 16);
+    const watch = watchId && (await sha256Hex2("dotbridge:task-watch:v1\n" + watchId)).slice(0, 16);
+    console.info(JSON.stringify({ component: stage === "receipt" ? "dotbridge.personal_receipt" : "dotbridge.personal_message",
+      trace, at, stage, outcome, reason, watch }));
+  } catch { /* Diagnostics must not interfere with the business transaction. */ }
 }
 async function logInboundHandoffStage(eventId, stage, source = "api") {
   try {
@@ -8676,17 +8922,31 @@ async function logUnverifiedQuote(eventId) {
 }
 async function toolCall(env, store, id, params, grantId, binding, ctx) {
   const args = params.arguments;
-  if (params.name !== receipt && params.name !== reply || !matchesKeys(args, params.name === receipt ? ["eventId"] : ["eventId", "text"]) || !isUuid(args.eventId)) {
+  const acknowledgeTask = params.name === receipt && args?.acknowledgeTask === true &&
+    isOwnerPeer(binding) && canReply(env) && !env.DOTBRIDGE_OWNER_PROBE;
+  const keys = params.name === reply ? ["eventId", "text"] : acknowledgeTask ? ["eventId", "acknowledgeTask"] : ["eventId"];
+  if (params.name !== receipt && params.name !== reply || !matchesKeys(args, keys) || !isUuid(args.eventId)) {
     return error(id, -32602, "Invalid tool arguments");
   }
   const outcome = params.name === receipt
-    ? canForward(env) ? await store.recordReceipt(args.eventId, grantId) : { ok: false, receiptDiagnostic: "forwarding_disabled" }
+    ? canForward(env) ? await store.recordReceipt(args.eventId, grantId, acknowledgeTask) : { ok: false, receiptDiagnostic: "forwarding_disabled" }
     : canReply(env) && (!isOneShot(binding) || await oneShotReplyAllowed(binding, args.text)) ? await store.queueReply(args.eventId, grantId, args.text, isOwnerPeer(binding)) : { ok: false };
-  if (outcome.receiptDiagnostic) ctx.waitUntil(logPersonalReceipt(args.eventId, outcome));
+  if (outcome.receiptDiagnostic) {
+    const recorded = logPersonalStage(args.eventId, "receipt", outcome.ok ? "recorded" : "rejected", outcome.receiptDiagnostic);
+    ctx.waitUntil(acknowledgeTask && outcome.ok && !outcome.duplicate
+      ? recorded.then(() => logPersonalStage(args.eventId, "reply", "queued", "task_acknowledgement"))
+      : recorded);
+  } else if (params.name === reply) {
+    ctx.waitUntil(logPersonalStage(args.eventId, "reply", outcome.ok ? "queued" : "rejected", outcome.code));
+  }
   if (params.name === receipt && outcome.ok && activeOwnerFileIntent(env, binding)) {
     ctx.waitUntil(publishOwnerFileIntent(env, store, args.eventId, grantId));
   }
   const payload = { eventId: args.eventId, outcome: params.name === receipt ? "receipt_recorded" : "reply_queued" };
+  if (acknowledgeTask && outcome.ok) {
+    payload.replyState = outcome.replyState;
+    payload.duplicate = outcome.duplicate;
+  }
   return result(id, outcome.ok ? { content: [{ type: "text", text: JSON.stringify(payload) }], structuredContent: payload } : { isError: true, content: [{ type: "text", text: "Action unavailable for this event." }] });
 }
 __name(toolCall, "toolCall");
@@ -8706,8 +8966,14 @@ function validProactiveRequestId(requestId) {
 async function proactiveToolCall(env, id, params, grantId) {
   const args = params.arguments;
   const queue = params.name === proactiveQueue;
-  if (!matchesKeys(args, queue ? ["requestId", "text"] : ["requestId"]) || !validProactiveRequestId(args.requestId) ||
-      queue && (typeof args.text !== "string" || !args.text.trim() || !args.text.isWellFormed() || new TextEncoder().encode(args.text).length > 4096)) {
+  const scheduled = queue && isRecord(args) && ("scheduleId" in args || "runId" in args || "scheduledFor" in args);
+  const trigger = scheduled && "scheduledFor" in args;
+  const runKey = trigger ? occurrenceKey(args,Date.now()) : scheduled ? scheduleKey(args) : undefined;
+  const keys = scheduled ? ["requestId","text","scheduleId",trigger ? "scheduledFor" : "runId"] :
+    queue ? ["requestId","text"] : ["requestId"];
+  if (scheduled && !runKey || !matchesKeys(args, keys) || !validProactiveRequestId(args.requestId) ||
+      queue && (args.requestId.startsWith("wxjob.") || typeof args.text !== "string" || !args.text.trim() ||
+        !args.text.isWellFormed() || new TextEncoder().encode(args.text).length > 4096)) {
     return error(id, -32602, "Invalid proactive tool arguments");
   }
   const bindingFingerprint = env.DOTBRIDGE_PROACTIVE_BINDING_FINGERPRINT;
@@ -8715,12 +8981,12 @@ async function proactiveToolCall(env, id, params, grantId) {
   const { requestId } = args;
   const outbox = env.DOTBRIDGE_PROACTIVE_OUTBOX;
   const row = queue
-    ? outbox.enqueue({ requestId, text: args.text, grantId, bindingFingerprint })
+    ? outbox.enqueue({ requestId, text: args.text, grantId, bindingFingerprint, runKey })
     : outbox.status({ requestId, bindingFingerprint });
   if (!proactiveStatuses.has(row?.status)) {
     return result(id, { isError: true, content: [{ type: "text", text: "Proactive send unavailable for this request ID." }] });
   }
-  const payload = { requestId, status: row.status };
+  const payload = { requestId, ...row };
   return result(id, { content: [{ type: "text", text: JSON.stringify(payload) }], structuredContent: payload });
 }
 function attachmentChannel(env, binding) {
@@ -9217,6 +9483,14 @@ const selectedChunkTool = {
   }, required: ["eventId", "uploadToken", "offset", "chunkBase64"], additionalProperties: false },
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
 };
+const selectedProgressTool = {
+  name: "get_personal_attachment_upload_progress",
+  description: "Read the confirmed offset for the same reserved upload before submission. Resume at nextOffset only while receiving. staged_not_sent is ready for its first submission. Never replay an uncertain submission. Keep the credential private.",
+  inputSchema: { type: "object", properties: {
+    eventId: { type: "string" }, uploadToken: { type: "string", pattern: "^dbu_[A-Za-z0-9_-]{43}$" }
+  }, required: ["eventId", "uploadToken"], additionalProperties: false },
+  annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+};
 const reserveResultTool = {
   name: "reserve_personal_attachment_result",
   description: "Reserve one file result for the current owner's explicit request before selecting or producing it. This does not start a build or send a message.",
@@ -9238,11 +9512,12 @@ async function selectedUploadScope(env, store, eventId, grantId, reserve = false
   const source = await store.selectedResultSource(eventId, grantId, subscriptionId, bindingKey, reserve, outerDigest);
   return source ? { eventId, bindingKey, grantId, subscriptionId, ...source } : null;
 }
-async function selectedUploadAllowed(env, permit) {
+async function selectedUploadAllowed(env, permit, outerDigest) {
   const binding = bindingFor(env);
   if (!selectedResultUpload(env, binding)) return false;
-  const current = await selectedUploadScope(env, getStore(env, binding), permit.eventId, permit.grantId);
+  const current = await selectedUploadScope(env, getStore(env, binding), permit.eventId, permit.grantId, false, outerDigest);
   return Boolean(current && current.bindingKey === permit.bindingKey && current.subscriptionId === permit.subscriptionId &&
+    (!env.DOTBRIDGE_OWNER_ATTACHMENT_SUBMIT || current.alreadyReserved) &&
     permit.expiresAt <= current.expiresAt && permit.expiresAt > Date.now());
 }
 async function selectedUploadCall(env, store, id, args, grantId, beginUpload) {
@@ -9294,6 +9569,7 @@ async function selectedSubmissionCall(env, store, id, params, grantId, channel) 
     outcome = "rejected";
   } else {
     outcome = await channel.submitResult(scope, args.sha256, permit => selectedUploadAllowed(env, permit));
+    if (outcome !== "submitted" && outcome !== "duplicate") env.DOTBRIDGE_HEALTH.issue("attachment_not_confirmed");
   }
   return result(id, { structuredContent: { outcome }, content: [{ type: "text", text: "Attachment result: " + outcome }] });
 }
@@ -9304,8 +9580,6 @@ function validAttachmentFile(value) {
     Object.entries(value).every(([key, field]) => ["file_id", "download_url"].includes(key) ||
       ["mime_type", "file_name"].includes(key) && typeof field === "string" && field.length <= 255);
 }
-// Share one callback across due jobs to leave room for incoming owner messages.
-const taskWakeDelay = 5 * 60_000;
 const taskDueEvent = {
   name: TASK_DUE_EVENT,
   description: "A tracked owner task needs a status check. Claim its wake and inspect only the registered execution. Never dispatch or replay a task from this event.",
@@ -9316,30 +9590,51 @@ const taskDueEvent = {
 };
 const taskScopes = [PERSONAL_SUBSCRIBE_SCOPE, PERSONAL_REPLY_SCOPE, PERSONAL_PROACTIVE_SCOPE];
 const taskSecurity = [{ type: "oauth2", scopes: taskScopes }];
-const taskActions = {
-  list: ["eventId", "outerDigest"],
-  open: ["eventId", "outerDigest", "projectId", "threadId", "reportEveryMinutes"],
-  bind: ["watchId", "turnId"],
-  claim: ["watchId", "wakeId"],
-  status: ["watchId"],
-  schedule: ["watchId", "eventId", "outerDigest", "reportEveryMinutes"],
-  progress: ["watchId", "turnId", "phase", "text"],
-  finish: ["watchId", "turnId", "status", "text"]
+const queryTasksTool = {
+  name: "get_personal_tasks",
+  description: "Use a new acknowledged owner follow-up to read active tasks and up to five recent outcomes. Filter only by a verified project ID. Resolve ambiguity before choosing a conversation. Verify approvals on the exact native turn. Submitted means provider acceptance, not phone receipt.",
+  inputSchema: { type: "object", additionalProperties: false, required: ["eventId", "outerDigest"], properties: {
+    eventId: eventIdSchema, outerDigest: { type: "string", pattern: "^[a-f0-9]{64}$", description: "SHA-256 of eventId, LF and the exact signed outer text." },
+    projectId: { type: "string", pattern: hostIdPattern }
+  } },
+  annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  securitySchemes: taskSecurity, _meta: { securitySchemes: taskSecurity }
 };
-const terminalStates = ["completed", "failed", "interrupted", "blocked", "cancelled"];
-const hostIdPattern = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$";
-const hostIdentifier = value => typeof value === "string" && value.length === 36 && new RegExp(hostIdPattern).test(value);
+const healthTool = {
+  ...queryTasksTool, name: "get_personal_bridge_status",
+  description: "Read 点桥状态 for a new acknowledged owner message. Summarize current leases, active tasks and recent API observations. Unknown does not establish an outage. Attachment configuration does not prove delivery.",
+  inputSchema: { ...queryTasksTool.inputSchema, properties: { eventId: eventIdSchema,
+    outerDigest: queryTasksTool.inputSchema.properties.outerDigest } }
+};
+const workflowStatusTool = workflowTool(healthTool);
+async function queryTasksCall(env, store, id, args, grantId, health, workflow = false) {
+  const keys = ["eventId", "outerDigest"];
+  if (!health && args?.projectId !== undefined) keys.push("projectId");
+  if ((workflow ? !isRecord(args) || !validWorkflowQuery(args) || "sourceEventId" in args && !isUuid(args.sourceEventId)
+        : !matchesKeys(args, keys)) || !isUuid(args.eventId) ||
+      typeof args.outerDigest !== "string" || !hex256.test(args.outerDigest) ||
+      args.projectId !== undefined && !hostIdentifier(args.projectId)) {
+    return error(id, -32602, "Invalid task query arguments");
+  }
+  const scope = await taskScope(env, store, grantId);
+  const answer = scope && (workflow ? await store.workflowStatus(scope,args) : health ? await store.bridgeStatus(scope, args) : await store.queryTasks(scope, args));
+  if (!answer || answer.callbackPending) return result(id, { isError: true, content: [{ type: "text",
+    text: answer?.callbackPending ? "callback_pending: Wait for acceptance and check the same event." : "Task query unavailable." }] });
+  return result(id, { structuredContent: answer, content: [{ type: "text", text: JSON.stringify(answer) }] });
+}
 const trackTaskTool = {
   name: "track_personal_task",
-  description: "Open once for an acknowledged owner request before delegation. Include the returned non-secret marker in the handoff only when created=true. Bind the verified native turn. Claim each signed wake once for read-only follow-up. Check status before reporting. Progress and finish queue a single bound WeChat text per phase. Never re-dispatch a job or resend an uncertain report.",
+  description: "Open once for an acknowledged owner request before delegation. Only for an already authorized project handoff needing chat clarification, ask queues one ordinary question and freezes the target. Supply only the action and target in the question. The server adds a deadline and questionNumber. Record a decision without acknowledgeTask, then call list. For unmatchedDecision, the ordinary reply is already handled. Never delegate on unmatchedDecision, decisionHandled or question_unknown. Confirm only the matched fresh unquoted numbered reply with the original scope digest. This never grants native approval. Include the returned marker only when created=true. Bind the verified turn. Claim each signed wake once for read-only follow-up. Never re-dispatch or resend an uncertain report.",
   inputSchema: { type:"object", additionalProperties:false, required:["action"], properties:{
-    action: { type:"string", enum:Object.keys(taskActions), description:"open(eventId,outerDigest,projectId,threadId,reportEveryMinutes); bind(watchId,turnId); claim(watchId,wakeId) for each ID; status(watchId); list(eventId,outerDigest) on a new follow-up; schedule(watchId,eventId,outerDigest,reportEveryMinutes); progress(watchId,turnId,phase,text); finish(watchId,turnId,status,text)" },
+    action: { type:"string", enum:Object.keys(taskActions), description:"open(eventId,outerDigest,projectId,threadId,reportEveryMinutes); ask(same fields,scopeDigest,text); list(eventId,outerDigest) on a new follow-up or decision; confirm or cancel(eventId,outerDigest,watchId,scopeDigest) only for the matched new event 确认 N or 取消确认 N; bind(watchId,turnId); claim(watchId,wakeId) for each ID; status(watchId); schedule(watchId,eventId,outerDigest,reportEveryMinutes); progress(watchId,turnId,phase,text) with approvalRef only for awaiting_approval; finish(watchId,turnId,status,text)" },
     eventId:eventIdSchema, watchId:eventIdSchema, wakeId:eventIdSchema,
     outerDigest:{ type:"string", pattern:"^[a-f0-9]{64}$", description:"SHA-256 of eventId, LF and the exact signed outer text." },
+    scopeDigest:{ type:"string", pattern:"^[a-f0-9]{64}$", description:"For ask, confirm or cancel only. SHA-256 of the original authorized action, exact target and scope. Recheck the original authorization before continuing. Never use for native approval." },
     projectId:{ type:"string",pattern:hostIdPattern }, threadId:{type:"string",pattern:hostIdPattern},
     turnId:{ type:["string","null"],description:"Exact verified native turn. Null only for a pre-dispatch failure, block or cancellation." },
     reportEveryMinutes:{type:"integer",minimum:0,maximum:1440,description:"0 for no periodic messages. Use the owner's requested interval of at least 5 minutes."},
-    phase:{type:"string",enum:["started","progress"]}, status:{type:"string",enum:terminalStates},
+    phase:{type:"string",enum:["started","progress","awaiting_approval"]}, status:{type:"string",enum:terminalStates},
+    approvalRef:{type:"string",pattern:"^[a-f0-9]{64}$",description:"For awaiting_approval only. SHA-256 of the stable native approval item ID verified in this exact turn. Notify the owner with the action, reason and native approval location. Keep tracking this turn. Never grant approval or include credentials."},
     text:{type:"string",minLength:1,maxLength:4096}
   } },
   annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:false,openWorldHint:true},
@@ -9384,16 +9679,23 @@ async function changeTaskSubscription(env,store,id,method,params,grantId) {
   return result(id,{id:subId,refreshBefore:new Date(record.expiresAt).toISOString(),cursor:null,truncated:false});
 }
 function validTaskAction(args) {
-  if (!isRecord(args) || typeof args.action !== "string" || !Object.hasOwn(taskActions,args.action) ||
-      !matchesKeys(args,["action",...taskActions[args.action]])) return false;
+  if (!isRecord(args) || typeof args.action !== "string" || !Object.hasOwn(taskActions,args.action)) return false;
+  const keys = ["action",...taskActions[args.action]];
+  if (args.action === "progress" && args.phase === "awaiting_approval") {
+    keys.push("approvalRef");
+    if (typeof args.approvalRef !== "string" || !hex256.test(args.approvalRef)) return false;
+  }
+  if (!matchesKeys(args,keys)) return false;
   if ("watchId" in args && !isUuid(args.watchId) || "wakeId" in args && !isUuid(args.wakeId)) return false;
+  if ("scopeDigest" in args && (typeof args.scopeDigest !== "string" || !hex256.test(args.scopeDigest))) return false;
+  if (args.action === "ask" && replySize(args.text) > OWNER_REPLY_MAX_BYTES) return false;
   if ("eventId" in args && (!isUuid(args.eventId) || typeof args.outerDigest !== "string" || !hex256.test(args.outerDigest))) return false;
   if ("reportEveryMinutes" in args && (!Number.isInteger(args.reportEveryMinutes) || args.reportEveryMinutes !== 0 && args.reportEveryMinutes < 5 ||
       args.reportEveryMinutes > 1440)) return false;
   if ("projectId" in args && (!hostIdentifier(args.projectId) || !hostIdentifier(args.threadId))) return false;
   if ("turnId" in args && !hostIdentifier(args.turnId) && !(args.action === "finish" && args.turnId === null)) return false;
   if ("status" in args && !terminalStates.includes(args.status)) return false;
-  if ("phase" in args && !["started","progress"].includes(args.phase)) return false;
+  if ("phase" in args && !["started","progress","awaiting_approval"].includes(args.phase)) return false;
   return !("text" in args) || typeof args.text === "string" && args.text.trim() && args.text.isWellFormed() &&
     new TextEncoder().encode(args.text).length <= 4096;
 }
@@ -9401,11 +9703,19 @@ async function taskToolCall(env,store,id,args,grantId) {
   if (!validTaskAction(args)) return error(id,-32602,"Invalid task tracking arguments");
   const textDigest = args.text ? await sha256Hex2(args.text) : null;
   const scope = await taskScope(env,store,grantId);
-  const handoff = scope && args.action === "open" && await store.inboundHandoffTarget(args.eventId, grantId, scope.sourceSubscription);
+  const handoff = scope && ["open","ask"].includes(args.action) && await store.inboundHandoffTarget(args.eventId, grantId, scope.sourceSubscription);
   const verified = handoff && await activeInboundInbox(env.DOTBRIDGE_INBOUND_HANDOFF_TICKET, handoff.inbox) ? handoff : null;
   const answer = scope && await store.trackTask(scope,args,textDigest,verified);
-  if (answer?.requestId && !answer.duplicate && (args.action === "progress" || args.action === "finish")) {
+  if (answer?.callbackPending) {
+    void logPersonalStage(args.eventId, args.action, "callback_pending");
+    return result(id,{isError:true,content:[{type:"text",text:"callback_pending: Receipt recorded. Wait for callback acceptance and check the same event once. Do not delegate or send another reply."}]});
+  }
+  if (answer?.requestId && (args.action === "progress" || args.action === "finish" && !answer.duplicate)) {
     answer.delivery = await store.flushTaskNotice(scope,answer.requestId);
+  }
+  if (args.action !== "status" && args.action !== "list") {
+    const outcome = !answer ? "unavailable" : answer.replyState ?? (answer.duplicate || answer.created === false ? "duplicate" : args.status ?? "recorded");
+    void logPersonalStage(args.eventId, args.phase ?? args.action, outcome, answer?.delivery, answer?.watchId ?? args.watchId);
   }
   return result(id,answer ? {structuredContent:answer,content:[{type:"text",text:JSON.stringify(answer)}]} :
     {isError:true,content:[{type:"text",text:"Task unavailable, expired or already claimed."}]});
@@ -9589,8 +9899,8 @@ var mcp = {
           const beginUpload = replyAllowed && scopes.includes(PERSONAL_SUBSCRIBE_SCOPE) && selectedResultUpload(env, binding);
           const uploadReady = beginUpload && await attachmentSnapshot(env, store, grantId) && await liveEventAuthorizationBinding(env);
           const issuer = await buildIssuerProof(request, buildDelegation, grantId);
-          return result(id, { tools: [...(replyAllowed ? tools : []), ...(proactiveReady ? proactiveTools : []),
-            ...(trackingReady ? [trackTaskTool] : []),
+          return result(id, { tools: [...(replyAllowed ? personalReplyTools(env, binding) : []), ...(proactiveReady ? proactiveTools : []),
+            ...(trackingReady ? [trackTaskTool, queryTasksTool, healthTool, workflowStatusTool] : []),
             ...(channel ? channel.tools.filter(tool => !selected || tool.name !== attachmentSend)
               .map(tool => advertisedAttachmentTool(tool, env.DOTBRIDGE_INBOUND_HANDOFF_TICKET?.routed)) : []),
             ...(channel && env.DOTBRIDGE_ATTACHMENT_HANDOFF ? [env.DOTBRIDGE_INBOUND_HANDOFF_TICKET?.routed
@@ -9600,6 +9910,8 @@ var mcp = {
                   ? authorizeRoutedInboundHandoffTool : authorizeInboundHandoffTool] : []),
             ...(uploadReady ? [env.DOTBRIDGE_OWNER_ATTACHMENT_SUBMIT ? bindOuterText(selectedUploadTool) : selectedUploadTool] : []),
             ...(uploadReady && env.DOTBRIDGE_XIAOZHI_CHUNK ? [selectedChunkTool] : []),
+            ...(uploadReady && env.DOTBRIDGE_XIAOZHI_CHUNK && env.DOTBRIDGE_OWNER_ATTACHMENT_SUBMIT?.uploadProgress
+              ? [bindOuterText(selectedProgressTool)] : []),
             ...(uploadReady && env.DOTBRIDGE_OWNER_ATTACHMENT_SUBMIT ? [reserveResultTool, submitResultTool].map(bindOuterText) : []),
             ...(outbound ? outbound.tools : []), ...(eventAuthorizationReady ? [eventAuthorizationTool] : []),
             ...(issuer ? [buildDelegationTool] : [])] });
@@ -9610,6 +9922,11 @@ var mcp = {
               (trackingReady || method === "events/unsubscribe")) return await changeTaskSubscription(env,store,id,method,params,grantId);
           return scopes.includes(PERSONAL_SUBSCRIBE_SCOPE) ? await changeSubscription(env, store, id, method, params, ctx.props.grantId, binding.expiresAt) : json({ error: "insufficient_scope" }, 403);
         case "tools/call":
+          if (trackingReady && params.name === workflowStatusTool.name)
+            return await queryTasksCall(env,store,id,params.arguments,grantId,false,true);
+          if (trackingReady && (params.name === queryTasksTool.name || params.name === healthTool.name)) {
+            return await queryTasksCall(env,store,id,params.arguments,grantId,params.name === healthTool.name);
+          }
           if (trackingReady && params.name === trackTaskTool.name) return await taskToolCall(env,store,id,params.arguments,grantId);
           if (proactiveReady && (params.name === proactiveQueue || params.name === proactiveStatus)) {
             return scopes.includes(PERSONAL_PROACTIVE_SCOPE) ? await proactiveToolCall(env, id, params, ctx.props.grantId) : proactiveDenied(env, id);
@@ -9634,6 +9951,19 @@ var mcp = {
               return error(id, -32602, "Invalid attachment chunk");
             }
             const answer = await env.DOTBRIDGE_XIAOZHI_CHUNK({ ...args, grantId }, permit => selectedUploadAllowed(env, permit));
+            return result(id, { structuredContent: answer, content: [{ type: "text", text: answer.outcome }] });
+          }
+          if (beginUpload && env.DOTBRIDGE_XIAOZHI_CHUNK && env.DOTBRIDGE_OWNER_ATTACHMENT_SUBMIT?.uploadProgress &&
+              params.name === selectedProgressTool.name) {
+            const args = params.arguments;
+            if (!matchesKeys(args, ["eventId", "uploadToken", "outerDigest"]) || !isUuid(args.eventId) ||
+                typeof args.outerDigest !== "string" || !hex256.test(args.outerDigest) ||
+                typeof args.uploadToken !== "string" || !/^dbu_[A-Za-z0-9_-]{43}$(?![\s\S])/u.test(args.uploadToken)) {
+              return error(id, -32602, "Invalid attachment progress arguments");
+            }
+            const answer = await env.DOTBRIDGE_OWNER_ATTACHMENT_SUBMIT.uploadProgress({
+              eventId: args.eventId, uploadToken: args.uploadToken, grantId
+            }, permit => selectedUploadAllowed(env, permit, args.outerDigest));
             return result(id, { structuredContent: answer, content: [{ type: "text", text: answer.outcome }] });
           }
           if (beginUpload && env.DOTBRIDGE_OWNER_ATTACHMENT_SUBMIT &&
@@ -9673,6 +10003,7 @@ async function deliverOne(env, store, ctx) {
   } catch {
   } finally {
     const finished = await store.finishEvent({ eventId, claimId, outcome });
+    ctx.waitUntil(logPersonalStage(eventId, "callback", finished.ok ? outcome : "unconfirmed", finished.code));
     if (finished.ok && outcome === "accepted" && !attachmentId && activeOwnerFileIntent(env, bindingFor(env))) {
       ctx.waitUntil(publishOwnerFileIntent(env, store, eventId, subscription.grantId));
     }
@@ -9741,6 +10072,8 @@ async function peerReadiness(request, env, store, binding) {
     const active = before && current && current.id === before.id && current.grantId === before.grantId && current.callbackUrl === before.callbackUrl && current.ownerKeyVersion === before.ownerKeyVersion;
     const diagnostic = active ? null : checked.expiredAt !== void 0 ? "subscription_expired" : verified.reason ?? "subscription_changed";
     const outcome = diagnostic ?? (mode === "auto" && repliesEnabled ? null : "controls_unready");
+    env.DOTBRIDGE_HEALTH.observe("peer");
+    if (diagnostic) env.DOTBRIDGE_HEALTH.issue(diagnostic);
     return readinessResponse({
       mode,
       repliesEnabled,
@@ -9782,7 +10115,10 @@ async function adapterAction(env, store, binding, route, data, ctx, peerProof) {
       expectedRevision: snapshot.controls.revision,
       verifiedLargeOriginal
     });
-    if (saved.ok) ctx.waitUntil(drain(env, store, ctx).catch(() => {}));
+    if (saved.ok) {
+      ctx.waitUntil(logPersonalStage(saved.id, "inbound", "accepted", "attachment"));
+      ctx.waitUntil(drain(env, store, ctx).catch(() => {}));
+    }
     return json(saved, saved.ok ? 202 : 409);
   }
   if (route === "inbound") {
@@ -9811,6 +10147,22 @@ async function adapterAction(env, store, binding, route, data, ctx, peerProof) {
     } catch {
       return json({ error: "project_configuration_unavailable" }, 503);
     }
+    const voice = data?.message?.item_list?.[0];
+    if (voice?.type === 3) {
+      const question = voice.voice_item?.text;
+      if (probe !== undefined || !isOwnerPeer(binding) || controls.mode !== "auto" || !controls.repliesEnabled ||
+          !Array.isArray(data.message.item_list) || data.message.item_list.length !== 1 || "ref_msg" in data.message ||
+          !matchesKeys(voice,["type","voice_item"]) || !matchesKeys(voice.voice_item,["text"]) ||
+          !["点桥状态","任务进度","请用文字提问"].includes(question)) return json({error:"unsupported_media"},409);
+      const normalizedVoice = await normalizeWechatInbound({binding,mode:controls.mode,projects,
+        delivery:{...data,message:{...data.message,item_list:[{type:1,text_item:{text:question}}]}}});
+      if (!normalizedVoice.ok) return json({error:normalizedVoice.code},409);
+      const {subscription} = await store.subscriptionSnapshot();
+      const voiceScope = subscription && await taskScope(env,store,subscription.grantId);
+      if (!voiceScope) return json({error:"voice_unavailable"},409);
+      const saved = await store.enqueue({...normalizedVoice.value,voiceScope,expectedRevision:controls.revision});
+      return json(saved,saved.ok ? 202 : 409,saved.ok ? {"X-DotBridge-Typing":"1"} : {});
+    }
     const itemReference = data?.message?.item_list?.[0]?.ref_msg;
     const attachmentReference = env.DOTBRIDGE_ATTACHMENT_HANDOFF && isOwnerPeer(binding) &&
       isRecord(itemReference) && Object.keys(itemReference).length === 0 && isUuid(data.attachmentReference)
@@ -9829,6 +10181,7 @@ async function adapterAction(env, store, binding, route, data, ctx, peerProof) {
     const precedingRequest = fixedQuoteProject && itemReference === void 0 && typeof outerText === "string"
       ? precedingAttachmentRequest(outerText) : null;
     const precedingFiles = !!precedingRequest && precedingRequest.projectLabel === fixedQuoteProject;
+    let referenceLookup = "no_lookup";
     const normalized = await normalizeWechatInbound({
       binding,
       delivery: data,
@@ -9843,6 +10196,7 @@ async function adapterAction(env, store, binding, route, data, ctx, peerProof) {
       async lookupReference(scope) {
         if (scope.projectId !== null) return null;
         const entry = await store.getReference(scope.id);
+        referenceLookup = entry ? "cache_hit" : "cache_miss";
         return entry ? { ...entry, ...binding, id: scope.id, projectId: null } : null;
       }
     });
@@ -9897,13 +10251,20 @@ async function adapterAction(env, store, binding, route, data, ctx, peerProof) {
         }
       }
     }
+    const chatDecision = parseTaskDecision(message.text, outerText, itemReference);
     const saved = await store.enqueue({ ...message, expectedRevision: controls.revision, eventAuthorizationBinding,
-      ownerFileIntent, resultBinding, taskBinding, quoteUnavailable, attachmentHandoff, attachmentIntake });
+      ownerFileIntent, resultBinding, taskBinding, quoteUnavailable, attachmentHandoff, attachmentIntake, chatDecision });
     if (probe !== void 0 && !saved.ok) return json({ error: "acceptance_filtered" }, 409);
+    if (saved.ok) ctx.waitUntil(logPersonalStage(saved.id, "inbound", "accepted", "text"));
+    if (saved.ok && itemReference !== undefined && isOwnerPeer(binding)) {
+      ctx.waitUntil(logPersonalStage(saved.id, "reference", attachmentReference ? "attachment_linked" :
+        message.quote ? "text_resolved" : "unavailable", referenceLookup));
+    }
     if (saved.ok && quoteUnavailable) ctx.waitUntil(logUnverifiedQuote(saved.id));
     if (saved.ok) ctx.waitUntil(drain(env, store, ctx).catch(() => {
     }));
-    return json(saved, saved.ok ? 202 : 409);
+    return json(saved, saved.ok ? 202 : 409, saved.ok && isOwnerPeer(binding) && controls.mode === "auto" &&
+      controls.repliesEnabled && probe === undefined ? {"X-DotBridge-Typing":"1"} : {});
   }
   if (route === "flush") {
     if (!relayReady(env) || controls.mode === "off") return json({ error: "paused" }, 409);
@@ -9914,39 +10275,59 @@ async function adapterAction(env, store, binding, route, data, ctx, peerProof) {
   if (route === "replies/claim") {
     if (!await liveReplyGrant(env, store)) return empty();
     const claim2 = await store.claimReply();
+    if (claim2) ctx.waitUntil(logPersonalStage(claim2.eventId, "reply", "claimed"));
     return claim2 ? json(claim2) : empty();
   }
   if (!isUuid(data?.eventId) || !isUuid(data?.claimId)) return json({ error: "invalid_input" }, 400);
   if (route === "replies/check") {
     if (!matchesKeys(data, ["eventId", "claimId"])) return json({ error: "invalid_input" }, 400);
-    return await liveReplyGrant(env, store) && await store.beginReply(data.eventId, data.claimId) ? empty() : json({ error: "claim_unavailable" }, 409);
+    const permitted = await liveReplyGrant(env, store) && await store.beginReply(data.eventId, data.claimId);
+    ctx.waitUntil(logPersonalStage(data.eventId, "reply", permitted ? "permitted" : "rejected", permitted ? void 0 : "claim_unavailable"));
+    if (!permitted) return json({ error: "claim_unavailable" }, 409);
+    const response = empty();
+    if (permitted.taskQuestion) response.headers.set("X-DotBridge-Task-Question", "1");
+    return response;
   }
   const confirmIsolation = route === "replies/isolation-confirm";
   const releaseIsolation = route === "replies/isolation-release";
   const stageIsolation = route === "replies/result" && data.outcome === "isolated_unknown_v2";
-  if (confirmIsolation || releaseIsolation || stageIsolation) {
-    const keys = stageIsolation ? ["eventId", "claimId", "outcome"] : ["eventId", "claimId"];
+  const emptyReceipt = route === "replies/result" && data.outcome === "isolated_empty_v3";
+  if (confirmIsolation || releaseIsolation || stageIsolation || emptyReceipt) {
+    const keys = ["eventId", "claimId"];
+    if (stageIsolation || emptyReceipt) keys.push("outcome");
+    if (emptyReceipt) {
+      keys.push("reason");
+      if (!["empty_object", "empty_errmsg"].includes(data.reason)) return json({ error: "invalid_input" }, 400);
+    }
     if (!matchesKeys(data, keys)) return json({ error: "invalid_input" }, 400);
     const verified = isOwnerPeer(binding) && canReply(env) && (await checkPeerSubscription(env, store)).snapshot;
     if (!verified) return json({ error: "isolation_unavailable" }, 409);
     const proof = {
       eventId: data.eventId,
       claimId: data.claimId,
+      bindingKey: taskTrackingEnabled(env) ? await liveEventAuthorizationBinding(env) : null,
       expectedSubscriptionRevision: verified.revision,
       expectedControlsRevision: verified.controls.revision
     };
     let finished2;
-    if (stageIsolation) finished2 = await store.stageUnknownReply(proof);
+    if (emptyReceipt) {
+      finished2 = await store.recordEmptyReply(proof);
+      if (finished2.ok) env.DOTBRIDGE_HEALTH.issue("empty_reply_receipt");
+      ctx.waitUntil(logPersonalStage(data.eventId, "reply", finished2.ok ? "unknown" : "unconfirmed", finished2.ok ? data.reason : finished2.code));
+    } else if (stageIsolation) finished2 = await store.stageUnknownReply(proof);
     else if (confirmIsolation) finished2 = await store.confirmUnknownReply(proof);
     else {
       finished2 = await store.releaseUnknownReply(proof);
+      ctx.waitUntil(logPersonalStage(data.eventId, "reply", finished2.ok ? "unknown" : "unconfirmed", finished2.isolation ?? finished2.code));
       if (finished2.isolation === "released") ctx.waitUntil(drain(env, store, ctx).catch(() => {
       }));
     }
     return json(finished2, finished2.ok ? 200 : 409);
   }
-  if (!(matchesKeys(data, ["eventId", "claimId", "outcome"]) || matchesKeys(data, ["eventId", "claimId", "outcome", "replyId"]))) return json({ error: "invalid_input" }, 400);
+  if (!(matchesKeys(data, ["eventId", "claimId", "outcome"]) || matchesKeys(data, ["eventId", "claimId", "outcome", "replyId"]) || matchesKeys(data, ["eventId","claimId","outcome","replyParts"]))) return json({ error: "invalid_input" }, 400);
   const finished = await store.finishReply(data);
+  if (finished.ok && data.outcome !== "submitted") env.DOTBRIDGE_HEALTH.issue("reply_not_confirmed");
+  ctx.waitUntil(logPersonalStage(data.eventId, "reply", finished.ok ? data.outcome : "unconfirmed", finished.code));
   return json(finished, finished.ok ? 200 : 409);
 }
 __name(adapterAction, "adapterAction");
@@ -9963,6 +10344,8 @@ async function proactiveAdapterAction(request, env, binding, pathname) {
   const claim = pathname === "/personal/proactive/claim";
   const finish = pathname === "/personal/proactive/result";
   const keys = claim ? ["bindingFingerprint"] : finish ? ["requestId", "claimToken", "bindingFingerprint", "outcome"] : ["requestId", "claimToken", "bindingFingerprint"];
+  if (finish && data?.reason !== undefined) keys.push("reason");
+  if (finish && data?.providerReceiptDigest !== undefined) keys.push("providerReceiptDigest");
   if (!matchesKeys(data, keys) || typeof data.bindingFingerprint !== "string" || !/^[a-f0-9]{64}$/u.test(data.bindingFingerprint) ||
       !claim && (!validProactiveRequestId(data.requestId) || typeof data.claimToken !== "string" || !proactiveClaimToken.test(data.claimToken)) ||
       finish && !["submitted", "rejected", "pending_confirmation", "cancelled"].includes(data.outcome)) {
@@ -9971,16 +10354,21 @@ async function proactiveAdapterAction(request, env, binding, pathname) {
   const bindingFingerprint = env.DOTBRIDGE_PROACTIVE_BINDING_FINGERPRINT;
   if (bindingFingerprint !== data.bindingFingerprint) return json({ error: "binding_unavailable" }, 409);
   if (claim) {
-    const job = outbox.claim(bindingFingerprint);
+    env.DOTBRIDGE_HEALTH.observe("dispatch");
+    const job = await getStore(env, binding).claimProactive();
     if (!job) return empty();
     const { requestId, claimToken, text, expiresAt, grantId } = job;
     if (!await hasProactiveGrant(env, grantId, bindingFingerprint)) {
-      outbox.finish({ requestId, claimToken, bindingFingerprint, outcome: "cancelled" });
+      outbox.finish({ requestId, claimToken, bindingFingerprint, outcome: "cancelled", reason: "grant_unavailable" });
       return empty();
     }
     return json({ requestId, claimToken, bindingFingerprint, text, expiresAt });
   }
-  if (finish) return outbox.finish(data) ? empty() : json({ error: "claim_unavailable" }, 409);
+  if (finish) {
+    if (!outbox.finish(data)) return json({ error: "claim_unavailable" }, 409);
+    if (data.outcome !== "submitted") env.DOTBRIDGE_HEALTH.issue("dispatch_" + data.outcome);
+    return empty();
+  }
   const prior = outbox.eligible(data);
   return prior && await hasProactiveGrant(env, prior.grantId, bindingFingerprint) && outbox.begin(data)
     ? empty() : json({ error: "claim_unavailable" }, 409);

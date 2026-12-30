@@ -4,6 +4,7 @@ import { channel } from 'node:diagnostics_channel';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 import { isRecord } from '../../src/http.js';
+import { isNativeMp4 } from './attachment-content.mjs';
 import { eventArtifactBytes, inboundOriginalBytes, inlineAttachmentBytes, largeInboundLifetimeMs,
   selectedOriginalBytes, selectedRetryBudgetMs,
   selectedUploadAttempts, selectedUploadBudgetMs } from './attachment-limits.mjs';
@@ -23,6 +24,18 @@ const uploadChunkBytes = 64 * 1024;
 const hexKey = /^[0-9a-f]{32}$/iu;
 const pngHeader = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
 const paddedSize = (size) => (Math.floor(size / 16) + 1) * 16;
+
+// A positive video size must match the original or its padded CDN transfer, even on a block boundary.
+export function nativeVideoSize(value, limit) {
+  if (value === undefined || value === 0 || value === '0') return 0;
+  const n = typeof value === 'string' && /^[1-9][0-9]{0,8}(?![\s\S])/u.test(value) ? Number(value) : value;
+  // An ftyp box and the moov/trak/mdia/hdlr path alone require at least 60 bytes.
+  return Number.isSafeInteger(n) && n >= 60 && (n <= limit || n === paddedSize(limit)) ? n : null;
+}
+
+function checkVideoSize(hint, plain, cipher) {
+  if (hint && hint !== plain && hint !== cipher) fail('attachment_integrity_failed', 'download_response_length');
+}
 const md5 = (bytes) => createHash('md5').update(bytes).digest('hex');
 const transientUploadStatus = new Set([408, 429, 500, 502, 503, 504]);
 const nativePreconnectCodes = new Set(['UND_ERR_CONNECT_TIMEOUT', 'ECONNREFUSED', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH']);
@@ -303,11 +316,13 @@ function reportOwnerImageMetadata(payload, report) {
   else if (hint % 16 !== 0) report('image_size_hint_unaligned');
 }
 
-function incoming(item, expectedFileBytes, allowMissingImageSize, fileLimit, ownerNativeImage, largeOriginal = false) {
+function incoming(item, expectedFileBytes, allowMissingImageSize, fileLimit, ownerNativeImage, largeOriginal = false,
+  ownerNativeVideo = false) {
+  const video = item?.type === 5 && ownerNativeVideo === true;
   if (!isRecord(item) || item.ref_msg != null || item.is_completed === false ||
-      (item.type !== 4 && item.type !== 2)) fail('attachment_metadata_invalid');
+      (!video && item.type !== 4 && item.type !== 2)) fail('attachment_metadata_invalid');
   const file = item.type === 4;
-  const payload = file ? item.file_item : item.image_item;
+  const payload = file ? item.file_item : video ? item.video_item : item.image_item;
   if (!isRecord(payload) || !isRecord(payload.media) ||
       (payload.media.encrypt_type !== undefined &&
         payload.media.encrypt_type !== 0 && payload.media.encrypt_type !== 1)) {
@@ -315,6 +330,7 @@ function incoming(item, expectedFileBytes, allowMissingImageSize, fileLimit, own
   }
   let size;
   let cipherSize;
+  let videoSize;
   if (file) {
     const declaresSize = Object.hasOwn(payload, 'len');
     const lengthPattern = largeOriginal ? /^[1-9][0-9]{0,8}(?![\s\S])/u : /^[1-9][0-9]{0,7}$/u;
@@ -328,6 +344,12 @@ function incoming(item, expectedFileBytes, allowMissingImageSize, fileLimit, own
     if (!Number.isSafeInteger(size) || size < 1) fail('attachment_metadata_invalid');
     if (size > fileLimit) fail('attachment_too_large');
     cipherSize = paddedSize(size);
+  } else if (video) {
+    videoSize = nativeVideoSize(payload.video_size, fileLimit);
+    if (videoSize === null ||
+        (payload.video_md5 !== undefined && (typeof payload.video_md5 !== 'string' || !hexKey.test(payload.video_md5)))) {
+      fail('attachment_metadata_invalid');
+    }
   } else if (ownerNativeImage === true) {
     // The inbound reference's middle-image size does not frame the original CDN response.
     const hint = payload.mid_size;
@@ -342,7 +364,7 @@ function incoming(item, expectedFileBytes, allowMissingImageSize, fileLimit, own
   }
   const { aes_key: aesKey, full_url: fullUrl, encrypt_query_param: query } = payload.media;
   let key;
-  if (!file && payload.aeskey !== undefined) {
+  if (!file && !video && payload.aeskey !== undefined) {
     if (typeof payload.aeskey !== 'string' || !hexKey.test(payload.aeskey)) {
       fail('attachment_metadata_invalid', 'download_key_invalid');
     }
@@ -353,11 +375,12 @@ function incoming(item, expectedFileBytes, allowMissingImageSize, fileLimit, own
   } else {
     key = decodeAes(aesKey);
   }
-  const downloadUrl = file && fullUrl === '' ? undefined : fullUrl;
-  const downloadQuery = file && query === '' ? undefined : query;
-  return { key, size, cipherSize, limit: file ? fileLimit : MAX_NATIVE_FILE_BYTES,
-    expectedMd5: file ? payload.md5?.toLowerCase() : undefined,
-    url: cdnUrl('download', downloadUrl, downloadQuery, undefined, { canonicalFileQuery: file, allowOwnerImageQuery: !file && ownerNativeImage === true }) };
+  const downloadUrl = (file || video) && fullUrl === '' ? undefined : fullUrl;
+  const downloadQuery = (file || video) && query === '' ? undefined : query;
+  return { key, size, cipherSize, videoSize, limit: file || video ? fileLimit : MAX_NATIVE_FILE_BYTES,
+    expectedMd5: file ? payload.md5?.toLowerCase() : video ? payload.video_md5?.toLowerCase() : undefined,
+    url: cdnUrl('download', downloadUrl, downloadQuery, undefined,
+      { canonicalFileQuery: file || video, allowOwnerImageQuery: item.type === 2 && ownerNativeImage === true }) };
 }
 
 function discard(response) {
@@ -445,7 +468,7 @@ export function createIlinkFileTransport({ request, eventArtifacts = false, sele
     return response;
   }
 
-  async function download(item, { signal, expectedFileBytes, allowMissingImageSize, ownerNativeImage,
+  async function download(item, { signal, expectedFileBytes, allowMissingImageSize, ownerNativeImage, ownerNativeVideo,
     reportImageMetadata } = {}) {
     let deadline;
     let bounded;
@@ -453,12 +476,12 @@ export function createIlinkFileTransport({ request, eventArtifacts = false, sele
       if (ownerNativeImage === true && item?.type === 2 && !signal?.aborted) {
         reportOwnerImageMetadata(item.image_item, reportImageMetadata);
       }
-      const { url, key, size, cipherSize, limit, expectedMd5 } = incoming(item, expectedFileBytes,
-        allowMissingImageSize, fileLimit, ownerNativeImage);
+      const { url, key, size, cipherSize, videoSize, limit, expectedMd5 } = incoming(item, expectedFileBytes,
+        allowMissingImageSize, fileLimit, ownerNativeImage, false, ownerNativeVideo);
       deadline = AbortSignal.timeout(15_000);
       bounded = signal ? AbortSignal.any([signal, deadline]) : deadline;
       const response = await exactRequest(url, { method: 'GET', signal: bounded });
-      const ciphertext = await boundedBody(response, bounded, cipherSize ?? paddedSize(limit), cipherSize);
+      const ciphertext = await boundedBody(response, bounded, cipherSize ?? paddedSize(Math.min(videoSize || limit, limit)), cipherSize);
       if (ciphertext.length === 0 || ciphertext.length % 16 !== 0) {
         fail('attachment_integrity_failed', 'download_response_length');
       }
@@ -468,8 +491,10 @@ export function createIlinkFileTransport({ request, eventArtifacts = false, sele
       } catch {
         fail('attachment_integrity_failed', 'download_decrypt_failed');
       }
+      checkVideoSize(videoSize, bytes.length, ciphertext.length);
       if (bytes.length === 0 || bytes.length > limit ||
-          (size !== undefined && bytes.length !== size) || (expectedMd5 && md5(bytes) !== expectedMd5)) {
+          (size !== undefined && bytes.length !== size) || (expectedMd5 && md5(bytes) !== expectedMd5) ||
+          (item.type === 5 && !isNativeMp4(bytes.length, (offset, length) => bytes.subarray(offset, offset + length)))) {
         fail('attachment_integrity_failed');
       }
       return bytes;
@@ -479,18 +504,19 @@ export function createIlinkFileTransport({ request, eventArtifacts = false, sele
   }
 
   // The caller writes only into a private, unpublished staging file until this resolves.
-  async function downloadOriginalFile(item, { signal, expectedFileBytes, write } = {}) {
+  async function downloadOriginalFile(item, { signal, expectedFileBytes, ownerNativeVideo = false, write } = {}) {
     let deadline;
     let bounded;
     try {
-      if (item?.type !== 4 || typeof write !== 'function' || !Number.isSafeInteger(expectedFileBytes) ||
+      const video = item?.type === 5 && ownerNativeVideo === true;
+      if ((!video && item?.type !== 4) || typeof write !== 'function' || !Number.isSafeInteger(expectedFileBytes) ||
           expectedFileBytes <= eventArtifactBytes || expectedFileBytes > inboundOriginalBytes) {
         fail('attachment_metadata_invalid');
       }
-      const { url, key, size, cipherSize, expectedMd5 } = incoming(item, expectedFileBytes, false,
-        inboundOriginalBytes, false, true);
-      if (size !== expectedFileBytes) fail('attachment_integrity_failed');
-      deadline = AbortSignal.timeout(Math.min(largeInboundLifetimeMs, 30_000 + Math.ceil(size / 32)));
+      const { url, key, size, cipherSize, videoSize, expectedMd5 } = incoming(item, expectedFileBytes, false,
+        inboundOriginalBytes, false, true, video);
+      if (!video && size !== expectedFileBytes) fail('attachment_integrity_failed');
+      deadline = AbortSignal.timeout(Math.min(largeInboundLifetimeMs, 30_000 + Math.ceil(expectedFileBytes / 32)));
       bounded = signal ? AbortSignal.any([signal, deadline]) : deadline;
       const response = await exactRequest(url, { method: 'GET', signal: bounded });
       const decipher = createDecipheriv('aes-128-ecb', key, null);
@@ -498,7 +524,7 @@ export function createIlinkFileTransport({ request, eventArtifacts = false, sele
       let plainBytes = 0;
       async function store(bytes) {
         try {
-          if (plainBytes + bytes.length > size) fail('attachment_integrity_failed');
+          if (plainBytes + bytes.length > expectedFileBytes) fail('attachment_integrity_failed');
           if (!bytes.length) return;
           digest?.update(bytes);
           await write(bytes);
@@ -506,7 +532,7 @@ export function createIlinkFileTransport({ request, eventArtifacts = false, sele
           plainBytes += bytes.length;
         } finally { bytes.fill(0); }
       }
-      await readBoundedBody(response, bounded, cipherSize, cipherSize, async value => {
+      const transferred = await readBoundedBody(response, bounded, paddedSize(expectedFileBytes), cipherSize, async value => {
         for (let offset = 0; offset < value.byteLength; offset += uploadChunkBytes) {
           await store(decipher.update(value.subarray(offset, offset + uploadChunkBytes)));
         }
@@ -515,19 +541,25 @@ export function createIlinkFileTransport({ request, eventArtifacts = false, sele
       try { tail = decipher.final(); }
       catch { fail('attachment_integrity_failed', 'download_decrypt_failed'); }
       await store(tail);
-      if (plainBytes !== size || (digest && digest.digest('hex') !== expectedMd5)) fail('attachment_integrity_failed');
+      checkVideoSize(videoSize, plainBytes, transferred);
+      if (!plainBytes || (!video && plainBytes !== size) || (digest && digest.digest('hex') !== expectedMd5)) {
+        fail('attachment_integrity_failed');
+      }
       return plainBytes;
     } catch (error) {
       throw downloadFailure(error, deadline, bounded);
     }
   }
 
-  async function sendMedia({ botToken, contextToken, toUserId, name, bytes, clientId, signal, stillAuthorized, diagnostic } = {}, image) {
+  async function sendMedia({ botToken, contextToken, toUserId, name, bytes, clientId, signal, stillAuthorized, diagnostic } = {}, kind) {
+    const image = kind === 'image';
+    const video = kind === 'video';
     let stage = 'attachment_parameters';
     const report = (outcome, code, status, providerResponse, progress) =>
       emitReplyDiagnostic(diagnostic, stage, outcome, code, status, providerResponse, progress);
     if (!opaque(botToken) || !opaque(contextToken) || !opaque(toUserId, 256) || !opaque(clientId, 128) ||
-        (image ? typeof stillAuthorized !== 'function' : !filename(name)) || !(bytes instanceof Uint8Array) ||
+        (image ? typeof stillAuthorized !== 'function' : !filename(name)) ||
+        (video && (!/\.mp4$/iu.test(name) || typeof stillAuthorized !== 'function')) || !(bytes instanceof Uint8Array) ||
         bytes.byteLength === 0 || bytes.byteLength > (image ? MAX_NATIVE_FILE_BYTES : outboundFileLimit)) {
       report('rejected', 'invalid_input');
       return { outcome: 'rejected' };
@@ -541,7 +573,8 @@ export function createIlinkFileTransport({ request, eventArtifacts = false, sele
     try {
       const retrySelectedFile = selectedOriginals === true && !image;
       const plaintext = retrySelectedFile && Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
-      if (image && !recognizedImage(plaintext)) {
+      if ((image && !recognizedImage(plaintext)) ||
+          (video && !isNativeMp4(plaintext.length, (offset, length) => plaintext.subarray(offset, offset + length)))) {
         report('rejected', 'invalid_input');
         return { outcome: 'rejected' };
       }
@@ -600,7 +633,7 @@ export function createIlinkFileTransport({ request, eventArtifacts = false, sele
               'X-WECHAT-UIN': Buffer.from(String(randomBytes(4).readUInt32BE()), 'ascii').toString('base64'),
             },
             body: JSON.stringify({
-              filekey, media_type: image ? 1 : 3, to_user_id: toUserId, rawsize: plaintext.length,
+              filekey, media_type: image ? 1 : video ? 2 : 3, to_user_id: toUserId, rawsize: plaintext.length,
               rawfilemd5: rawDigest, filesize: ciphertextLength, no_need_thumb: true, aeskey: key.toString('hex'),
               base_info: { channel_version: '3.0.0-beta-1', bot_agent: 'DotBridge/0.2.0-rc.5' },
             }),
@@ -680,6 +713,7 @@ export function createIlinkFileTransport({ request, eventArtifacts = false, sele
         aes_key: aesKey, encrypt_type: 1,
       };
       const item = image ? { type: 2, image_item: { media, mid_size: ciphertextLength } }
+        : video ? { type: 5, video_item: { media, video_size: ciphertextLength } }
         : { type: 4, file_item: { file_name: name, len: String(plaintext.length), media } };
       const nativeInput = { botToken, signal: bounded, body: { msg: {
           from_user_id: '', to_user_id: toUserId, client_id: clientId, message_type: 2, message_state: 2,
@@ -757,7 +791,8 @@ export function createIlinkFileTransport({ request, eventArtifacts = false, sele
   return {
     download,
     downloadOriginalFile,
-    sendFile: (delivery) => sendMedia(delivery, false),
-    sendImage: (delivery) => sendMedia(delivery, true),
+    sendFile: (delivery) => sendMedia(delivery, 'file'),
+    sendImage: (delivery) => sendMedia(delivery, 'image'),
+    sendVideo: (delivery) => sendMedia(delivery, 'video'),
   };
 }

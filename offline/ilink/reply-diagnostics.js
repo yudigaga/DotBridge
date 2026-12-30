@@ -8,7 +8,9 @@ const transportCodes = new Set([
 const diagnosticCodes = {
   attachment_peer: {
     ready: new Set(['owner_context_checked', 'original_claimed', 'transport_ready']),
-    rejected: new Set(['owner_context_rejected', 'authorization_rejected', 'claim_mismatch', 'peer_rejected']),
+    rejected: new Set(['owner_context_rejected', 'authorization_rejected', 'claim_mismatch', 'peer_rejected',
+      'subscription_unavailable', 'binding_mismatch', 'intent_unavailable', 'apk_verifier_unavailable',
+      'apk_verification_rejected', 'original_unavailable', 'original_mismatch', 'store_rejected']),
   },
   attachment_parameters: {
     ready: new Set(['upload_parameters_ready']),
@@ -38,7 +40,7 @@ const diagnosticCodes = {
   },
   reply_transport: { unknown: transportCodes },
   reply_provider: {
-    unknown: new Set(['invalid_fields', 'contradictory_status']),
+    unknown: new Set(['invalid_fields', 'contradictory_status', 'provider_status_absent']),
     submitted: new Set(['provider_accepted', 'provider_status_absent']),
     failed: new Set(['provider_rejected']),
   },
@@ -94,6 +96,10 @@ export function emitReplyDiagnostic(log, stage, outcome, code, httpStatus, provi
   try {
     const shape = stage === 'reply_provider' && code === 'invalid_fields'
       ? { responseShape: providerResponseShape(providerResponse) } : {};
+    if (stage === 'reply_provider' && code === 'provider_status_absent') {
+      shape.receiptKind = outcome === 'submitted' ? 'native_id' :
+        Object.hasOwn(providerResponse, 'errmsg') ? 'empty_errmsg' : 'empty_object';
+    }
     const upload = {};
     if ((code === 'upload_retry_scheduled' || code === 'native_retry_scheduled') && isRecord(uploadProgress)) {
       const { nextAttempt, retryDelayMs } = uploadProgress;

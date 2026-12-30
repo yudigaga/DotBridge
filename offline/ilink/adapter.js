@@ -1,7 +1,8 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 
 import { isRecord, isUuid, matchesKeys, readJson } from '../../src/http.js';
-import { submitBoundWechatReply, wechatTextMaxBytes } from '../../wechat/reply.js';
+import { submitBoundWechatReply } from '../../wechat/reply.js';
+import { splitReply } from './reply-parts.js';
 import { isOwnerPeer, wechatScopeKeys } from '../../wechat/scope.js';
 import { emitReplyDiagnostic, IlinkSendError } from './reply-diagnostics.js';
 import { classifySendResult, isNativeMessageId as validMessageId, isUnknownReplyIsolationCandidate } from './send-result.js';
@@ -17,7 +18,6 @@ const maxClockSkewMs = 5_000;
 const maxOriginals = 256;
 // The Worker claim lasts 15 seconds. Keep time to report the outcome.
 const multipartSendBudgetMs = replyClaimMs - 1_000;
-const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 const mediaKeys = ['image_item', 'voice_item', 'file_item', 'video_item', 'tool_call_start_item', 'tool_call_result_item'];
 const deniedQuotes = new Set(['quote_unavailable', 'quote_project_conflict', 'manual_trigger_required', 'payload_too_large']);
 
@@ -30,7 +30,14 @@ async function verified(verify, ...args) {
   try { return await verify?.(...args); } catch { return null; }
 }
 
-function validateDirect(event, now) {
+function voiceQuery(transcript) {
+  const query = transcript?.trim().replace(/[。？?]$/u, '').trim();
+  if (/^(?:请)?(?:查一下|查看|查询)?点桥(?:的)?状态(?:怎么样)?$/u.test(query)) return '点桥状态';
+  if (/^(?:请)?(?:查一下|查看|查询)?(?:(?:当前|最近|现在)的?)?任务(?:的)?进度(?:怎么样)?$|^(?:现在)?有几个任务在跑$/u.test(query)) return '任务进度';
+  return '请用文字提问';
+}
+
+function validateDirect(event, now, allowVoice) {
   const peer = isOwnerPeer(event);
   const bindingKeys = wechatScopeKeys(event);
   if (!isRecord(event) || event.kind !== 'live' || event.chatType !== 'direct' ||
@@ -46,14 +53,27 @@ function validateDirect(event, now) {
       raw.create_time_ms <= now - inboundMaxAgeMs || raw.create_time_ms > now + maxClockSkewMs ||
       !Array.isArray(raw.item_list) || raw.item_list.length !== 1) return null;
   const [item] = raw.item_list;
-  const text = item?.text_item?.text;
-  if (!isRecord(item) || item.type !== 1 || item.is_completed === false || hasMedia(item) ||
-      typeof text !== 'string' || !text.trim() || Buffer.byteLength(text) > 8192) return null;
+  if (!isRecord(item) || item.is_completed === false) return null;
+  const voice = item.type === 3;
+  let text;
+  if (voice) {
+    if (!allowVoice || !peer || item.ref_msg !== undefined || item.text_item !== undefined ||
+        mediaKeys.some(key => key !== 'voice_item' && item[key] != null) || !isRecord(item.voice_item)) return null;
+    const transcript = item.voice_item.text;
+    if (transcript != null && (typeof transcript !== 'string' || Buffer.byteLength(transcript) > 8192 ||
+        transcript.includes(pairingPrefix))) return null;
+    // Neither untrusted transcription nor media locators enter the ordinary command parser.
+    text = voiceQuery(transcript);
+  } else {
+    text = item.text_item?.text;
+    if (item.type !== 1 || hasMedia(item) || typeof text !== 'string' || !text.trim() ||
+        Buffer.byteLength(text) > 8192) return null;
+  }
   const binding = Object.fromEntries(bindingKeys.map((key) => [key, event[key]]));
-  const reference = item.ref_msg === undefined ? undefined : projectReference(item.ref_msg);
+  const reference = item.ref_msg === undefined ? undefined : projectReference(item.ref_msg, peer);
   if (reference === null || (!peer && reference?.unavailable)) return null;
   return {
-    binding, text, reference, sourceId: raw.message_id, occurredAt: raw.create_time_ms,
+    binding, text, voice, reference, sourceId: raw.message_id, occurredAt: raw.create_time_ms,
     contextToken: typeof raw.context_token === 'string' ? raw.context_token : null,
   };
 }
@@ -84,19 +104,23 @@ function attachmentReferenceShape(ref) {
   };
 }
 
-function projectReference(ref) {
+function projectReference(ref, peer) {
   if (!isRecord(ref)) return { value: {}, sourceIds: [], unavailable: true, attachmentIssue: 'unsupported_shape' };
   const item = ref.message_item;
-  const nativeIds = [ref.svr_id, item?.msg_id, ref.message_id, ref.msg_id].filter((id) => id !== undefined);
+  const normalizeId = id => peer && typeof id === 'string' ? id.trim() || undefined : id;
+  const serverId = normalizeId(ref.svr_id);
+  const itemId = normalizeId(item?.msg_id);
+  const nativeIds = [serverId, itemId, ref.message_id, ref.msg_id].filter((id) => id !== undefined);
   const sourceIds = nativeIds.filter(validMessageId);
   const text = item?.text_item?.text;
   const { start, end, startindex, endindex, quotemd5 } = ref.partial_text ?? {};
   if ([text, start, end, quotemd5].some((value) => typeof value === 'string' && value.includes(pairingPrefix))) return null;
   const [quotedId] = nativeIds;
-  const allowedMedia = item?.type === 2 ? 'image_item' : item?.type === 4 ? 'file_item' : null;
+  const allowedMedia = item?.type === 2 ? 'image_item' : item?.type === 4 ? 'file_item' :
+    item?.type === 5 ? 'video_item' : null;
   // WeChat can replace a media reference with a NONE item containing its native ID and inert metadata.
   const idOnlyNoneItem = isRecord(item) && item.type === 0 &&
-    (ref.svr_id !== undefined || item.msg_id !== undefined) &&
+    (serverId !== undefined || itemId !== undefined) &&
     Object.keys(item).every((key) => ['type', 'msg_id', 'create_time_ms', 'update_time_ms', 'is_completed',
       'button_item_list', 'at_bot_username_list'].includes(key)) &&
     [item.create_time_ms, item.update_time_ms].every((value) => value === undefined ||
@@ -116,21 +140,20 @@ function projectReference(ref) {
   const attachment = {
     attachmentMessageId: attachmentIssue ? null : quotedId,
     attachmentIssue,
-    attachmentMedia: Boolean(allowedMedia || item?.image_item != null || item?.file_item != null),
+    attachmentMedia: Boolean(allowedMedia || item?.image_item != null || item?.file_item != null || item?.video_item != null),
   };
   const unavailable = () => ({ value: {}, sourceIds, unavailable: true, ...attachment });
+  if (attachmentIssue === 'invalid_id' || attachmentIssue === 'conflicting_ids') return unavailable();
+  // An inert NONE placeholder can identify a cached reply after attachment lookup misses.
+  if (peer && idOnlyNoneItem && !attachmentIssue) return { value: { svr_id: quotedId }, sourceIds, ...attachment };
   const projected = {};
-  if (ref.svr_id !== undefined) {
-    if (!validMessageId(ref.svr_id)) return unavailable();
-    projected.svr_id = ref.svr_id;
-  }
+  if (serverId !== undefined) projected.svr_id = serverId;
   if (item !== undefined) {
     if (!isRecord(item) || hasMedia(item) || (item.type !== undefined && item.type !== 1)) return unavailable();
-    if (text !== undefined && typeof text !== 'string') return unavailable();
-    if (item.msg_id !== undefined && !validMessageId(item.msg_id)) return unavailable();
+    if (text !== undefined && (typeof text !== 'string' || item.type === undefined && (!peer || !serverId && !itemId))) return unavailable();
     projected.message_item = {
-      ...(item.type !== undefined ? { type: item.type } : {}),
-      ...(item.msg_id !== undefined ? { msg_id: item.msg_id } : {}),
+      ...(item.type !== undefined || text !== undefined ? { type: 1 } : {}),
+      ...(itemId !== undefined ? { msg_id: itemId } : {}),
       ...(text !== undefined ? { text_item: { text } } : {}),
     };
   }
@@ -142,7 +165,7 @@ function projectReference(ref) {
   return { value: projected, sourceIds, ...attachment };
 }
 
-function workerEnvelope({ binding, sourceId, occurredAt, text, reference }, enrollmentSourceId, attachmentReference) {
+function workerEnvelope({ binding, sourceId, occurredAt, text, voice, reference }, enrollmentSourceId, attachmentReference) {
   if (reference?.sourceIds.includes(enrollmentSourceId)) return null;
   return {
     kind: 'live', chatType: 'direct', ...binding,
@@ -150,7 +173,8 @@ function workerEnvelope({ binding, sourceId, occurredAt, text, reference }, enro
     message: {
       message_id: sourceId, message_type: 1, create_time_ms: occurredAt,
       from_user_id: binding.senderId, to_user_id: binding.botId,
-      item_list: [{ type: 1, text_item: { text }, ...(reference ? { ref_msg: attachmentReference ? {} : reference.value } : {}) }],
+      item_list: [voice ? { type: 3, voice_item: { text } } :
+        { type: 1, text_item: { text }, ...(reference ? { ref_msg: attachmentReference ? {} : reference.value } : {}) }],
     },
   };
 }
@@ -164,32 +188,6 @@ function exactChallenge(text, nonce) {
   const expected = Buffer.from(pairingPrefix + nonce);
   const actual = Buffer.from(text);
   return actual.length === expected.length && timingSafeEqual(actual, expected);
-}
-
-function* replyUnits(text) {
-  for (const { segment } of graphemes.segment(text)) {
-    if (Buffer.byteLength(segment) <= wechatTextMaxBytes) yield segment;
-    else yield* segment;
-  }
-}
-
-function splitReply(text) {
-  if (Buffer.byteLength(text) <= wechatTextMaxBytes) return [text];
-  const segments = [];
-  let part = '';
-  let size = 0;
-  for (const unit of replyUnits(text)) {
-    const bytes = Buffer.byteLength(unit);
-    if (size + bytes > wechatTextMaxBytes) {
-      segments.push(part);
-      part = '';
-      size = 0;
-    }
-    part += unit;
-    size += bytes;
-  }
-  segments.push(part);
-  return segments;
 }
 
 function fragmentAttemptId(eventId, index) {
@@ -209,7 +207,7 @@ function fragmentAttemptId(eventId, index) {
 export function createIlinkAdapter({
   ownerId, authenticateOwner, verifyScan, verifyDirect, credentialStore, workerRequest, sendText, replyDiagnostic,
   rememberOwnerContext, rememberAttachmentContext, attestBuildSource, resolveAttachmentReference,
-  attachmentReferenceDiagnostic, verifyUnknownReplyIsolation, now = Date.now,
+  attachmentReferenceDiagnostic, verifyUnknownReplyIsolation, allowVoice = false, typing, now = Date.now,
 }) {
   let pending = null;
   let paired = false;
@@ -290,7 +288,7 @@ export function createIlinkAdapter({
 
   async function acceptInbound(evidence) {
     const envelope = await verified(verifyDirect, evidence);
-    const event = validateDirect(envelope, now());
+    const event = validateDirect(envelope, now(), allowVoice);
     if (!event) return deny('source_rejected');
     let saved;
     try { saved = await credentialStore.load(); } catch { return deny('state_unavailable'); }
@@ -341,6 +339,8 @@ export function createIlinkAdapter({
       const response = await workerRequest('/personal/inbound', delivery, proof);
       const result = await readJson(response, 1024);
       if (response.status === 409 && result?.code === 'duplicate') return deny('duplicate');
+      if (event.voice && response.status === 409 && (result?.error === 'unsupported_media' ||
+          result?.error === 'voice_unavailable' || result?.code === 'voice_unavailable')) return deny('source_rejected');
       if (peer && event.reference && response.status === 409 && matchesKeys(result, ['error']) && deniedQuotes.has(result.error)) {
         apiReferenceRejected = true;
         return deny('source_rejected');
@@ -364,16 +364,34 @@ export function createIlinkAdapter({
         return deny('project_rejected');
       }
       if (response.status !== 202 || result?.ok !== true || !isUuid(result.id)) return deny('intake_rejected');
+      if (peer && event.reference && typeof replyDiagnostic === 'function') {
+        const ref = envelope.message.item_list[0].ref_msg;
+        const shape = attachmentReferenceShape(ref);
+        const code = event.reference.attachmentIssue;
+        try {
+          replyDiagnostic({ stage: 'reference_projection', at: now(),
+            trace: createHash('sha256').update('dotbridge:personal-receipt:v1\n' + result.id).digest('hex').slice(0, 16),
+            type: shape.itemType, partial: shape.partialText,
+            serverId: typeof ref?.svr_id === 'string' && Boolean(ref.svr_id.trim()),
+            itemId: typeof ref?.message_item?.msg_id === 'string' && Boolean(ref.message_item.msg_id.trim()),
+            outcome: delivery.attachmentReference ? 'linked' : !event.reference.unavailable ? 'projected'
+              : code === 'invalid_id' || code === 'conflicting_ids' ? code : 'unavailable' });
+        } catch { /* Optional diagnostics cannot change the accepted event. */ }
+      }
       if (originals.get(sourceId) === entry && (peer || expiresAt > now())) {
         if (peer) entry.expiresAt = now() + ownerReplyWindowMs + replyClaimMs;
         entry.original = { ...binding, sourceId, eventId: result.id, contextToken, expiresAt: entry.expiresAt };
-        if (peer && typeof rememberAttachmentContext === 'function') {
+        if (peer && response.headers.get('X-DotBridge-Typing') === '1') {
+          typing?.start(result.id, contextToken);
+        }
+        if (peer && !event.voice && typeof rememberAttachmentContext === 'function') {
           void Promise.resolve().then(() => rememberAttachmentContext({
             binding: { ...binding }, eventId: result.id, sourceId, contextToken, observedAt: occurredAt,
+            ...(text.endsWith('【原生视频】') ? { nativeVideo: true } : {}),
             ...(proof && result.peerBuildReserved === true ? { peerBuild: true } : {}),
           })).catch(() => {});
         }
-        if (peer && rememberOwnerContext) {
+        if (peer && !event.voice && rememberOwnerContext) {
           const { accountId, botId, senderId } = binding;
           void Promise.resolve().then(() => rememberOwnerContext({
             binding: { accountId, botId, senderId }, chatType: 'direct', observedAt: occurredAt, contextToken,
@@ -401,16 +419,16 @@ export function createIlinkAdapter({
     }
   }
 
-  async function report(path, data, ...isolationStates) {
+  async function report(log, path, data, ...isolationStates) {
     let response;
     try { response = await workerRequest(path, data); }
     catch {
-      emitReplyDiagnostic(replyDiagnostic, 'reply_report', 'unconfirmed', 'worker_unreachable');
+      emitReplyDiagnostic(log, 'reply_report', 'unconfirmed', 'worker_unreachable');
       throw new Error('reply_result_unavailable');
     }
     const status = response?.status;
     if (Number.isInteger(status) && status !== 200) {
-      emitReplyDiagnostic(replyDiagnostic, 'reply_report', 'unconfirmed', 'worker_http_error', status);
+      emitReplyDiagnostic(log, 'reply_report', 'unconfirmed', 'worker_http_error', status);
       throw new Error('reply_result_unavailable');
     }
     let acknowledgement;
@@ -418,7 +436,7 @@ export function createIlinkAdapter({
     catch { /* Treat invalid and unreadable bodies as unconfirmed. */ }
     if (acknowledgement?.ok !== true || (isolationStates.length !== 0 &&
         (!matchesKeys(acknowledgement, ['ok', 'isolation']) || !isolationStates.includes(acknowledgement.isolation)))) {
-      emitReplyDiagnostic(replyDiagnostic, 'reply_report', 'unconfirmed', 'worker_invalid_response');
+      emitReplyDiagnostic(log, 'reply_report', 'unconfirmed', 'worker_invalid_response');
       throw new Error('reply_result_unavailable');
     }
     return acknowledgement;
@@ -436,7 +454,14 @@ export function createIlinkAdapter({
       claim = await readJson(response, isOwnerPeer(saved.binding) ? 8192 : 4096);
     } catch { return { outcome: 'claim_unavailable' }; }
 
+    const trace = isUuid(claim?.eventId)
+      ? createHash('sha256').update('dotbridge:personal-receipt:v1\n' + claim.eventId).digest('hex').slice(0, 16)
+      : undefined;
+    const log = row => replyDiagnostic?.({ ...row, trace, at: now() });
     let isolationCandidate = false;
+    let taskQuestion = false;
+    let replyParts;
+    let emptyReceipt;
     let isolation;
     const reply = await submitBoundWechatReply({
       binding: saved.binding, claim, now,
@@ -447,14 +472,18 @@ export function createIlinkAdapter({
         return original;
       },
       async takePermit(data) {
-        return (await workerRequest('/personal/replies/check', data)).status === 204;
+        const permit = await workerRequest('/personal/replies/check', data);
+        taskQuestion = permit.headers.get('X-DotBridge-Task-Question') === '1';
+        return permit.status === 204;
       },
       async submitText({ senderId, sourceId, contextToken, text }) {
+        typing?.finish(claim.eventId);
         const entry = getOriginal(sourceId);
         if (!entry?.original || entry.original.eventId !== claim.eventId ||
             containedSecret(text, contextToken, saved.botToken)) return { outcome: 'failed' };
         entry.original = null;
         const segments = splitReply(text);
+        const parts = [];
         const multipart = segments.length > 1;
         const deadline = Math.min(entry.expiresAt, claimRequestedAt + multipartSendBudgetMs);
         const remaining = deadline - now();
@@ -472,12 +501,17 @@ export function createIlinkAdapter({
           try { result = await sendText({ botToken: saved.botToken, body, ...(signal ? { signal } : {}) }); }
           catch (error) {
             const typed = error instanceof IlinkSendError;
-            emitReplyDiagnostic(replyDiagnostic, 'reply_transport', 'unknown',
+            isolationCandidate = taskQuestion && !multipart && isOwnerPeer(saved.binding) &&
+              typeof verifyUnknownReplyIsolation === 'function' && typed && ['timeout', 'network_error'].includes(error.code);
+            emitReplyDiagnostic(log, 'reply_transport', 'unknown',
               typed ? error.code : 'unclassified', typed ? error.httpStatus : undefined);
             return { outcome: 'unknown' };
           }
           const acknowledgement = classifySendResult(result, sourceId, containsSecret, (outcome, code) => {
-            emitReplyDiagnostic(replyDiagnostic, 'reply_provider', outcome, code, undefined, result);
+            emitReplyDiagnostic(log, 'reply_provider', outcome, code, undefined, result);
+            if (!multipart && outcome === 'unknown' && code === 'provider_status_absent') {
+              emptyReceipt = Object.hasOwn(result, 'errmsg') ? 'empty_errmsg' : 'empty_object';
+            }
           });
           if (!multipart) {
             isolationCandidate = typeof verifyUnknownReplyIsolation === 'function' && isOwnerPeer(saved.binding) &&
@@ -485,27 +519,45 @@ export function createIlinkAdapter({
             return acknowledgement;
           }
           if (acknowledgement.outcome !== 'submitted') return acknowledgement;
+          if (acknowledgement.replyId) parts.push({ replyId: acknowledgement.replyId, length: part.length });
+        }
+        const unique = new Set(parts.map(p => p.replyId)).size;
+        if (unique === segments.length) replyParts = parts;
+        if (multipart) {
+          try {
+            log({ stage: 'reply_parts', total: segments.length, withId: parts.length, unique,
+              outcome: replyParts ? 'complete' : unique < parts.length ? 'duplicate_id' : 'missing_id' });
+          } catch { /* Never retry a send on a diagnostic failure. */ }
         }
         return { outcome: 'submitted' };
       },
       async recordResult(data) {
+        typing?.finish(data.eventId);
         if (isolationCandidate && data.outcome === 'unknown') {
-          // A pre-circuit Worker must reject this request instead of silently releasing it.
-          await report('/personal/replies/result', { ...data, outcome: 'isolated_unknown_v2' }, 'pending');
+          if (!emptyReceipt) {
+            await report(log, '/personal/replies/result', { ...data, outcome: 'isolated_unknown_v2' }, 'pending');
+          }
           if (await verifyUnknownReplyIsolation() !== true) {
-            emitReplyDiagnostic(replyDiagnostic, 'reply_report', 'unconfirmed', 'worker_session_unready');
+            emitReplyDiagnostic(log, 'reply_report', 'unconfirmed', 'worker_session_unready');
             throw new Error('reply_result_unavailable');
           }
+          if (emptyReceipt) {
+            await report(log, '/personal/replies/result',
+              { ...data, outcome: 'isolated_empty_v3', reason: emptyReceipt }, 'empty_recorded');
+            isolation = 'released';
+            emitReplyDiagnostic(log, 'reply_report', 'acknowledged', 'worker_isolation_confirmed');
+            return;
+          }
           const claimProof = { eventId: data.eventId, claimId: data.claimId };
-          await report('/personal/replies/isolation-confirm', claimProof, 'confirmed');
-          const release = await report('/personal/replies/isolation-release', claimProof, 'released', 'circuit_open');
+          await report(log, '/personal/replies/isolation-confirm', claimProof, 'confirmed');
+          const release = await report(log, '/personal/replies/isolation-release', claimProof, 'released', 'circuit_open');
           isolation = release.isolation;
-          emitReplyDiagnostic(replyDiagnostic, 'reply_report', 'acknowledged',
+          emitReplyDiagnostic(log, 'reply_report', 'acknowledged',
             isolation === 'circuit_open' ? 'worker_circuit_open' : 'worker_isolation_confirmed');
           return;
         }
-        await report('/personal/replies/result', data);
-        emitReplyDiagnostic(replyDiagnostic, 'reply_report', 'acknowledged', 'worker_acknowledged');
+        await report(log, '/personal/replies/result', replyParts ? { ...data, replyParts } : data);
+        emitReplyDiagnostic(log, 'reply_report', 'acknowledged', 'worker_acknowledged');
       },
     });
     if (isolation === 'circuit_open') return { ...reply, circuitOpen: true };

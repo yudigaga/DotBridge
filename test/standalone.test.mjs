@@ -466,6 +466,11 @@ test('the signed owner event preserves project requests and keeps native quotati
     .result.structuredContent.outcome, 'receipt_recorded');
   assert.equal((await rpc('tools/call', { name: 'queue_personal_reply', arguments: { eventId: taggedId, text: replyQuote } }))
     .result.structuredContent.outcome, 'reply_queued');
+  for (let i = 0; i < 100; i++) {
+    const status = await fetcher('/personal/status/' + taggedId, { headers: { Authorization: 'Bearer ' + keys.ops } });
+    if ((await status.json()).eventState === 'accepted') break;
+    await delay(35);
+  }
   const reply = await fetcher('/personal/replies/claim', jsonPost({}, keys.adapter));
   assert.equal(reply.status, 200);
   const { claimId } = await reply.json();

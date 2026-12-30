@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { isRecord, readJson } from '../../src/http.js';
 import { ownerPeerBinding } from '../../wechat/scope.js';
 import { createIlinkAdapter } from './adapter.js';
+import { createTypingIndicator } from './typing.js';
 import { openQrCredentialStore } from './credential-store.js';
 import { createOneShotSender, createOneShotWorkerRequest } from './once-adapter.js';
 import { openOwnerContext, ownerContextRecorder } from './owner-context.mjs';
@@ -41,7 +42,7 @@ function fromBoundPrivatePeer(message, binding) {
 async function runPeer({
   qrBinding, personalDmConfirmed, expiresAt, signal, readControls, pauseWorker, readUpdates, workerRequest, sendText,
   pollState, readReadiness, rememberOwnerContext, receiveOwnerFile, observeAttachment, startAttachmentEgress, attestBuildSource,
-  requireBuildEgress, resolveAttachmentReference, traceAttachmentReferences, ingressDiagnostic,
+  requireBuildEgress, resolveAttachmentReference, traceAttachmentReferences, ingressDiagnostic, request,
   now = Date.now, pause = delay, log = () => {},
 }) {
   const startedAt = now();
@@ -82,6 +83,9 @@ async function runPeer({
     }
   };
   const adapter = createIlinkAdapter({
+    allowVoice: service,
+    typing: service ? createTypingIndicator({ request, signal: lifetime, ended, log,
+      botToken: qrBinding.botToken, senderId: binding.senderId }) : undefined,
     async verifyDirect(evidence) {
       return attested.delete(evidence) ? evidence : null;
     },
@@ -260,13 +264,14 @@ async function runPeer({
         const shape = ingressDiagnostic && ownerIngressShape(items);
         const ownerReport = ingressDiagnostic?.beginMedia ? ingressDiagnostic.beginMedia(shape) : ingressDiagnostic;
         ownerReport?.('shape', shape);
-        const outsideTextShape = !Array.isArray(items) || items.length !== 1 || items[0]?.type !== 1;
+        const outsideTextShape = !Array.isArray(items) || items.length !== 1 ||
+          !(items[0]?.type === 1 || (service && items[0]?.type === 3));
         if (!Number.isSafeInteger(message.create_time_ms) || message.create_time_ms <= acceptAfter) {
           if (outsideTextShape) observeAttachment?.('envelope_time_rejected');
           ownerReport?.('owner', 'envelope_time_rejected');
           continue;
         }
-        if (receiveOwnerFile && Array.isArray(items) && items.length === 1 && [2, 4].includes(items[0]?.type)) {
+        if (receiveOwnerFile && Array.isArray(items) && items.length === 1 && [2, 4, 5].includes(items[0]?.type)) {
           try { await receiveOwnerFile(message, { startedAt: acceptAfter, pairingId: qrBinding.pairingId,
             readActiveSubscription: readActiveAttachmentSubscription, signal: lifetime,
             ...(ownerReport ? { ingressDiagnostic: ownerReport } : {}) }); }
@@ -303,17 +308,20 @@ async function runPeer({
 
   async function reply() {
     while (!ended()) {
+      let waitMs = 1500;
       if (received && !accepting) {
         const result = await adapter.replyOnce();
-        if (result.outcome === 'submitted' && result.reported) log({ stage: 'reply', outcome: 'submitted' });
-        else if (result.outcome === 'unknown' && result.isolated === true && result.reported) log({ stage: 'reply', outcome: 'unknown_isolated' });
+        if (result.outcome === 'submitted' && result.reported) {
+          log({ stage: 'reply', outcome: 'submitted' });
+          waitMs = 500;
+        } else if (result.outcome === 'unknown' && result.isolated === true && result.reported) log({ stage: 'reply', outcome: 'unknown_isolated' });
         else if (result.outcome === 'unknown' && result.circuitOpen === true && result.reported) return fail('reply_circuit_open');
         else if (result.outcome !== 'idle') {
           const reason = result.outcome === 'unknown' ? 'reply_unknown' : 'reply_unavailable';
           return fail(reason);
         }
       }
-      await pause(1500, undefined, { signal: lifetime });
+      await pause(waitMs, undefined, { signal: lifetime });
     }
   }
 
@@ -463,7 +471,7 @@ export async function mountAttachmentEgress({
         if (result?.outcome === 'rejected') emitReplyDiagnostic(log, 'attachment_peer', 'rejected', 'peer_rejected');
         return result;
       };
-      selectedPeer = await openSelectedPeer({ enabled: true, directory, signal, now, readApprovedIntent,
+      selectedPeer = await openSelectedPeer({ enabled: true, directory, signal, now, readApprovedIntent, checkpoint: selected.checkpoint,
         ...(selected.submitEnabled && { submitOnce, submitEventAttachment,
           hasContext: scope => egress?.hasContext(scope) ?? false }) });
       configuration = { ...configuration,
@@ -630,7 +638,7 @@ export async function runPeerCli({
     }) : undefined;
     let accountState;
     const outcome = await runPeer({
-      qrBinding, personalDmConfirmed: true, expiresAt, signal, log: emit, workerRequest, readReadiness, rememberOwnerContext,
+      qrBinding, personalDmConfirmed: true, expiresAt, signal, log: emit, workerRequest, readReadiness, rememberOwnerContext, request,
       receiveOwnerFile, observeAttachment, startAttachmentEgress, attestBuildSource, requireBuildEgress: Boolean(buildDelivery),
       ingressDiagnostic,
       resolveAttachmentReference: environment.DOTBRIDGE_ATTACHMENT_HANDOFF === '1' ? gray?.resolveAttachmentReference : undefined,

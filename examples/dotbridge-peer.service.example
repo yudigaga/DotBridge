@@ -1,0 +1,19 @@
+[Unit]
+Description=DotBridge peer
+Wants=network-online.target
+After=network-online.target dotbridge-api.service
+
+[Service]
+Type=simple
+User=dotbridge
+Group=dotbridge
+WorkingDirectory=/home/dotbridge/dotbridge
+EnvironmentFile=/home/dotbridge/.config/dotbridge/peer.env
+ExecStart=/usr/bin/node offline/ilink/peer-run.js service
+UMask=0077
+NoNewPrivileges=true
+Restart=on-failure
+RestartSec=10s
+
+[Install]
+WantedBy=multi-user.target

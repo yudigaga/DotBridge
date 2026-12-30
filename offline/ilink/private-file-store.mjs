@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { eventArtifactBytes, inlineAttachmentBytes, selectedOriginalBytes } from './attachment-limits.mjs';
 
 import { commonAttachmentType } from './attachment-types.mjs';
-import { attachmentTextDecoders, decodeAttachmentText, matchesAttachmentContent, matchesAttachmentReader } from './attachment-content.mjs';
+import { attachmentTextDecoders, decodeAttachmentText, isNativeMp4, matchesAttachmentContent, matchesAttachmentReader } from './attachment-content.mjs';
 import { openOwnerOriginalSpool } from './owner-original-spool.mjs';
 
 export const maxPrivateFileBytes = inlineAttachmentBytes;
@@ -40,13 +40,14 @@ function validArchiveHeader(bytes) {
 
 const extensionOf = (name) => name.slice(name.lastIndexOf('.')).toLowerCase();
 
-export function isAttachmentName(name, { allowApk = false } = {}) {
+export function isAttachmentName(name, { allowApk = false, allowMp4 = false } = {}) {
   if (typeof name !== 'string' || !name.isWellFormed() || Buffer.byteLength(name) > 180 ||
       name !== name.trim() || name.startsWith('.') || blockedPathCharacters.test(name)) return false;
   const comparable = name.normalize('NFKC');
   return !comparable.startsWith('.') && !blockedPathCharacters.test(comparable) &&
     !reservedName.test(comparable) && !privateName.test(comparable) &&
-    (extensions.has(extensionOf(name)) || allowApk === true && extensionOf(name) === '.apk');
+    (extensions.has(extensionOf(name)) || allowApk === true && extensionOf(name) === '.apk' ||
+      allowMp4 === true && extensionOf(name) === '.mp4');
 }
 
 function validFile(name, bytes, allowApk, ownerFile = false) {
@@ -104,7 +105,7 @@ function privateMaterialScanner() {
   };
 }
 
-function validateOwnerOriginalFile(fd, name, byteCount, expectedDigest) {
+function validateOwnerOriginalFile(fd, name, byteCount, expectedDigest, nativeVideo) {
   const type = commonAttachmentType(name);
   if (!type) return false;
   const read = (offset, length) => {
@@ -120,6 +121,7 @@ function validateOwnerOriginalFile(fd, name, byteCount, expectedDigest) {
   const text = attachmentTextDecoders(type, read(0, Math.min(byteCount, 2))).map(decoder =>
     ({ decoder, scan: privateMaterialScanner(), decoded: true, foundText: false, rejected: false }));
   if (!text.length && !matchesAttachmentReader(type, byteCount, read)) return false;
+  if (nativeVideo && !isNativeMp4(byteCount, read)) return false;
   const scanRaw = privateMaterialScanner();
   const digest = createHash('sha256');
   function consume(state, bytes, stream) {
@@ -387,7 +389,7 @@ export function openPrivateFileStore(directory, { now = Date.now, eventArtifacts
       claimSelected({ bindingKey, id, name, bytes } = {}) {
         if (!eventArtifacts || !validReference(bindingKey, 'outbound', id) ||
             !Buffer.isBuffer(bytes) || !bytes.length || bytes.length > selectedOriginalBytes ||
-            !validFile(name, bytes, true)) return null;
+            !validFile(name, bytes, true, commonAttachmentType(name)?.extension === '.mp4')) return null;
         // The Peer already owns the complete verified original. Commit its one-use
         // receipt without writing another file-sized BLOB into the inbound quota.
         const key = reference('outbound', id);

@@ -8,7 +8,6 @@ import { selectedFileStage } from '../host/selected-result-runtime.mjs';
 import { createDurableNamespace } from './durable.mjs';
 import { createOAuthKV, createRateLimit } from './kv.mjs';
 import { workerConfig } from './config.mjs';
-import { createProactiveOutbox } from './proactive-outbox.mjs';
 import { verifyPeerBuildSource } from '../offline/ilink/peer-build-source.mjs';
 import { readPeerBuildProof } from './peer-build-notice.mjs';
 import { buildDeliveryPrefix } from './build-delivery-proof.mjs';
@@ -19,8 +18,21 @@ import { matchesKeys } from '../src/http.js';
 
 const workerModule = new URL('./v21-worker.mjs', import.meta.url);
 const shim = new URL('./worker-shim.mjs', import.meta.url).href;
-const expectedDigest = '67b5969c59a9ba4e72fbeb4fe2521e7625c29675c775a607ff365977ffd9baed';
+const expectedDigest = '481f6635d9eaee0be9b12c951c0cc74f89a9bcefec2360e6630aeaff95409d6f';
 if (createHash('sha256').update(readFileSync(workerModule)).digest('hex') !== expectedDigest) throw new Error('worker_bundle_hash_mismatch');
+const workerDependencies = {
+  'workflow-status.mjs': 'a1e24c45666f873af35077c9107d4f55ca7c2c81be0a39bb7d450b99eb60b8b7',
+  'task-state.mjs': 'f38a9e0a7e3648c4773ff7825a3c5effdcdf63a036a585a920dd92b275028335',
+  'task-notices.mjs': '555b1dce9e91d4979b91705bf435f930d32a87b50d867954b247a2eadba0cb8d',
+  'bridge-health.mjs': '471232ebc3c55b0b75e0a5ac91f2b5992b43b4d1875d9a02c8d59366a10577ed',
+  'attachment-commands.mjs': '0e37bc3cc4d155854a8e9a956c9cc9463af27e8fa3dad1ebe1edb6c3110103bc',
+};
+for (const [name, expected] of Object.entries(workerDependencies)) {
+  const bytes = readFileSync(new URL(name, import.meta.url));
+  if (createHash('sha256').update(bytes).digest('hex') !== expected) throw new Error('worker_bundle_hash_mismatch');
+}
+const { createProactiveOutbox } = await import('./proactive-outbox.mjs');
+const { createBridgeHealth } = await import('./bridge-health.mjs');
 const hook = registerHooks({
   resolve(specifier, context, next) {
     return specifier === 'cloudflare:workers' && context.parentURL === workerModule.href
@@ -112,6 +124,7 @@ export async function createStandalone({
   inboundHandoffTicket, enableOwnerFileIntent = false, selectedResultDelivery, diagnostic = () => {}, isHttpsReady = () => true,
 }) {
   const env = workerConfig(config);
+  env.DOTBRIDGE_HEALTH = createBridgeHealth();
   const selected = allowBusiness && ownerProbe === undefined ? selectedResultDelivery : undefined;
   if (selected && typeof selected.stage !== 'function') throw new Error('selected_result_ingress_unavailable');
   if (selected?.channel) env.DOTBRIDGE_XIAOZHI_RETURN_CHANNEL = selected.channel;

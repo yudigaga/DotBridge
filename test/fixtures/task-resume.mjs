@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ownerAttachmentBindingKey } from '../../offline/ilink/personal-file-bridge.mjs';
+import { createIlinkAdapter } from '../../offline/ilink/adapter.js';
 import { runPersonalRelay } from '../../relay/personal-run.js';
 import { runRelay } from '../../relay/run.js';
 import { createStandalone } from '../../runtime/server.mjs';
@@ -34,6 +35,7 @@ export async function taskResumeFixture(t, { attachments = true } = {}) {
   const ordinary = subscriptions.get(eventName);
   const due = subscriptions.get(dueEvent);
   const dueResponses = [];
+  let pendingCallback;
   let app, fetcher, relayStop, relayTask, relayError;
   let relayCycles = 0;
 
@@ -71,6 +73,7 @@ export async function taskResumeFixture(t, { attachments = true } = {}) {
           assert.equal(body.data.eventId, body.eventId);
         }
         sub.deliveries.push(body);
+        if (sub === ordinary && pendingCallback) await pendingCallback.promise;
         return { status: sub === due ? dueResponses.shift() ?? 204 : 204 };
       } catch (error) {
         relayError ??= error;
@@ -104,6 +107,7 @@ export async function taskResumeFixture(t, { attachments = true } = {}) {
     });
   }
   async function stop() {
+    pendingCallback?.resolve();
     relayStop?.abort();
     await relayTask;
     await app?.close();
@@ -134,21 +138,32 @@ export async function taskResumeFixture(t, { attachments = true } = {}) {
   assert.equal(controls.status, 200);
   await delay(15);
   let serial = 9007199254740992n;
-  async function accept(text) {
+  async function accept(text, reference, adapter) {
     const message = { message_id: String(serial++), message_type: 1, message_state: 2, create_time_ms: Date.now(),
-      from_user_id: binding.senderId, to_user_id: binding.botId, item_list: [{ type: 1, text_item: { text } }] };
-    const response = await fetcher('/personal/inbound', jsonPost({
-      kind: 'live', chatType: 'direct', routeKind: 'owner-peer', ...binding, message,
-    }, keys.adapter));
-    assert.equal(response.status, 202);
-    const { id: eventId } = await response.json();
+      from_user_id: binding.senderId, to_user_id: binding.botId,
+      item_list: [{ type: 1, text_item: { text }, ...(reference === undefined ? {} : { ref_msg: reference }) }] };
+    const envelope = { kind: 'live', chatType: 'direct', routeKind: 'owner-peer', ...binding, message };
+    let eventId;
+    if (adapter) {
+      message.context_token = 'fixture-context';
+      const result = await adapter.acceptInbound(envelope);
+      assert.equal(result.ok, true);
+      eventId = result.eventId;
+    } else {
+      const response = await fetcher('/personal/inbound', jsonPost(envelope, keys.adapter));
+      assert.equal(response.status, 202);
+      eventId = (await response.json()).id;
+    }
+    const expected = pendingCallback ? 'sending' : 'accepted';
     await until(async () => {
       if (relayError) throw relayError;
       const info = await fetcher('/personal/status/' + eventId, { headers: { Authorization: 'Bearer ' + keys.ops } });
-      return info.status === 200 && (await info.json()).eventState === 'accepted';
+      return info.status === 200 && (await info.json()).eventState === expected &&
+        ordinary.deliveries.some(body => body.eventId === eventId);
     }, 5_000);
-    assert.equal(ordinary.deliveries.filter(body => body.eventId === eventId).length, 1);
-    return { eventId, outerDigest: sha(eventId + '\n' + text) };
+    const deliveries = ordinary.deliveries.filter(body => body.eventId === eventId);
+    assert.equal(deliveries.length, 1);
+    return { eventId, outerDigest: sha(eventId + '\n' + deliveries[0].data.text) };
   }
   async function database(fn) {
     const files = (await readdir(directory)).filter(name => /^messages-.*\.sqlite$/u.test(name));
@@ -162,6 +177,18 @@ export async function taskResumeFixture(t, { attachments = true } = {}) {
   }
   return {
     rpc, call, accept, subscribe, due, ordinary, dueResponses,
+    acceptVoice(text, { extra = {}, sourceId = String(serial++), fields = {} } = {}) {
+      const message = { message_id: sourceId, message_type: 1, create_time_ms: Date.now(),
+        from_user_id: binding.senderId, to_user_id: binding.botId,
+        item_list: [{ type: 3, voice_item: { text }, ...extra }], ...fields };
+      return fetcher('/personal/inbound', jsonPost({ kind: 'live', chatType: 'direct', routeKind: 'owner-peer',
+        ...binding, message }, keys.adapter));
+    },
+    holdCallback() { pendingCallback = Promise.withResolvers(); },
+    releaseCallback() {
+      pendingCallback.resolve();
+      pendingCallback = undefined;
+    },
     async rotateDueKey() {
       due.previous = due.key;
       due.key = randomBytes(32);
@@ -180,10 +207,41 @@ export async function taskResumeFixture(t, { attachments = true } = {}) {
       outboxQuery('DROP TRIGGER fixture_interrupt');
       await boot();
     },
+    blockNoticeRemoval: () => database(db => db.exec(
+      "CREATE TRIGGER fixture_notice BEFORE DELETE ON personal_task_notices BEGIN SELECT RAISE(ABORT,'notice removal unavailable'); END")),
+    async restartWithRemovalRestored() {
+      await stop();
+      await database(db => db.exec('DROP TRIGGER fixture_notice'));
+      await boot();
+    },
     pendingNotices: () => database(db => db.prepare('SELECT request_id FROM personal_task_notices').all()
       .map(row => row.request_id)),
     changeBinding() { activeBinding = sha(randomUUID()); },
     controls: async () => (await fetcher('/personal/controls', { headers: { Authorization: 'Bearer ' + keys.peerOps } })).json(),
+    replyAdapter(sendText, replyDiagnostic) {
+      return createIlinkAdapter({
+        verifyDirect: envelope => envelope, credentialStore: { load: () => ({ binding: ownerPeerBinding(binding), botToken: pairing.botToken }) },
+        workerRequest: (path, data) => fetcher(path, jsonPost(data, keys.adapter)),
+        verifyUnknownReplyIsolation: async () => {
+          const response = await fetcher('/personal/peer-readiness', { headers: { Authorization: 'Bearer ' + keys.peerOps } });
+          const state = await response.json();
+          return state.mode === 'auto' && state.repliesEnabled && state.subscription.id === ordinary.id;
+        },
+        sendText, replyDiagnostic,
+      });
+    },
+    replyState: async eventId => (await (await fetcher('/personal/status/' + eventId,
+      { headers: { Authorization: 'Bearer ' + keys.ops } })).json()).replyState,
+    async submitQuestion(eventId) {
+      const reply = (route, body = {}) => fetcher('/personal/replies/' + route, jsonPost(body, keys.adapter));
+      const claim = await (await reply('claim')).json();
+      assert.equal(claim.eventId, eventId);
+      const ref = { eventId, claimId: claim.claimId };
+      assert.equal((await reply('check', ref)).status, 204);
+      assert.equal((await reply('result', { ...ref, outcome: 'submitted', replyId: String(serial++) })).status, 200);
+      assert.equal((await reply('claim')).status, 204);
+      return claim.text;
+    },
     proactive: (route, data = {}) => fetcher('/personal/proactive/' + route,
       jsonPost({ bindingFingerprint: fingerprint, ...data }, keys.proactiveDispatch)),
     revoke: () => fetcher('/oauth/token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
